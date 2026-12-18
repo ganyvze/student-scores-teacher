@@ -162,6 +162,21 @@ function createMockD1(): { db: D1Database; schemaStatements: string[]; tables: M
         return { success: true, results: [] };
       }
 
+      if (normalized === 'DELETE FROM scores') {
+        tables.scores = [];
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM quizzes') {
+        tables.quizzes = [];
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM students') {
+        tables.students = [];
+        return { success: true, results: [] };
+      }
+
       if (normalized === 'DELETE FROM scores WHERE quiz_id = ? AND student_id = ?') {
         tables.scores = tables.scores.filter(
           (s) => !(s.quiz_id === params[0] && s.student_id === params[1]),
@@ -352,4 +367,19 @@ test('API health, password login cookie auth, D1 auto-schema, and CRUD flow work
   assert.equal(deleteQuizRes.status, 200);
   assert.equal(tables.quizzes.length, 0);
   assert.equal(tables.scores.length, 0);
+
+  // 9. Restore snapshot via POST /api/gradebook/restore (undo support)
+  const restoreRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/gradebook/restore', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify(gbJson),
+    }),
+    env,
+  });
+  assert.equal(restoreRes.status, 200);
+  assert.equal(tables.students.length, 2);
+  assert.equal(tables.quizzes.length, 1);
+  assert.equal(tables.scores.length, 1);
+  assert.equal(tables.scores[0].score, 44);
 });

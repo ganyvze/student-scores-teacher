@@ -177,3 +177,13 @@ export async function deleteQuizApi(quizId: string): Promise<void> {
     method: 'DELETE',
   });
 }
+
+export async function restoreGradebookApi(snapshot: {
+  students: Student[];
+  quizzes: Quiz[];
+}): Promise<void> {
+  await apiRequest('/api/gradebook/restore', {
+    method: 'POST',
+    body: JSON.stringify(snapshot),
+  });
+}

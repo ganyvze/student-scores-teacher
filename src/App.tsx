@@ -20,6 +20,7 @@ import {
   loginWithPassword,
   logoutSession,
   renameStudentApi,
+  restoreGradebookApi,
   updateQuizApi,
   updateQuizCellScoreApi,
 } from './services/apiClient';
@@ -53,16 +54,37 @@ function GradebookApp() {
   const [quizModalOpen, setQuizModalOpen] = useState(false);
   const [editingQuiz, setEditingQuiz] = useState<Quiz | null>(null);
   const [savedToastVisible, setSavedToastVisible] = useState(false);
+  const [toastMode, setToastMode] = useState<'saved' | 'undone'>('saved');
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    students: Student[];
+    quizzes: Quiz[];
+  } | null>(null);
+  const [undoing, setUndoing] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
 
-  function showSavedToast() {
-    setSavedToastVisible(true);
+  const scheduleToastHide = useCallback((delayMs: number) => {
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       setSavedToastVisible(false);
-    }, 2000);
+    }, delayMs);
+  }, []);
+
+  function showToast(mode: 'saved' | 'undone') {
+    setToastMode(mode);
+    setSavedToastVisible(true);
+    scheduleToastHide(mode === 'saved' ? 5000 : 2000);
+  }
+
+  function cloneSnapshot(
+    currentStudents: Student[],
+    currentQuizzes: Quiz[],
+  ): { students: Student[]; quizzes: Quiz[] } {
+    return {
+      students: currentStudents.map((s) => ({ ...s })),
+      quizzes: currentQuizzes.map((q) => ({ ...q, scores: { ...q.scores } })),
+    };
   }
 
   const refreshCloudGradebook = useCallback(async () => {
@@ -134,18 +156,22 @@ function GradebookApp() {
   }, [students, selectedStudentId]);
 
   const commitLocalState = (nextStudents: Student[], nextQuizzes: Quiz[]) => {
+    const prevSnapshot = cloneSnapshot(students, quizzes);
     setStudents(nextStudents);
     setQuizzes(nextQuizzes);
     savePreviewGradebook(nextStudents, nextQuizzes);
-    showSavedToast();
+    setUndoSnapshot(prevSnapshot);
+    showToast('saved');
   };
 
   async function runCloudMutation(task: () => Promise<void>) {
     setApiErrorBanner(null);
+    const prevSnapshot = cloneSnapshot(students, quizzes);
     try {
       await task();
       await refreshCloudGradebook();
-      showSavedToast();
+      setUndoSnapshot(prevSnapshot);
+      showToast('saved');
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthenticated(false);
@@ -153,6 +179,33 @@ function GradebookApp() {
       }
       setApiErrorBanner(err instanceof Error ? err.message : '操作未能保存，请重试');
       throw err;
+    }
+  }
+
+  async function handleUndo() {
+    if (!undoSnapshot || undoing) return;
+    const target = undoSnapshot;
+    setUndoing(true);
+    setApiErrorBanner(null);
+    try {
+      if (storageMode === 'cloudflare') {
+        await restoreGradebookApi(target);
+        await refreshCloudGradebook();
+      } else {
+        setStudents(target.students);
+        setQuizzes(target.quizzes);
+        savePreviewGradebook(target.students, target.quizzes);
+      }
+      setUndoSnapshot(null);
+      showToast('undone');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      setApiErrorBanner(err instanceof Error ? err.message : '撤销失败，请重试');
+    } finally {
+      setUndoing(false);
     }
   }
 
@@ -476,12 +529,37 @@ function GradebookApp() {
       <div
         role="status"
         aria-live="polite"
-        className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-sm transition-all duration-150 pointer-events-none ${
-          savedToastVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
+        onMouseEnter={() => {
+          if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+        }}
+        onMouseLeave={() => {
+          if (savedToastVisible) {
+            scheduleToastHide(toastMode === 'saved' ? 3500 : 1500);
+          }
+        }}
+        className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-sm transition-all duration-150 ${
+          savedToastVisible
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : 'opacity-0 translate-y-2 pointer-events-none'
         }`}
       >
-        <Check className="w-3.5 h-3.5 text-[#4ADE80]" />
-        已保存
+        <span className="inline-flex items-center gap-1.5">
+          <Check className="w-3.5 h-3.5 text-[#4ADE80]" />
+          {toastMode === 'undone' ? '已撤销' : '已保存'}
+        </span>
+        {toastMode === 'saved' && undoSnapshot && (
+          <>
+            <span className="w-px h-3.5 bg-white/20" aria-hidden="true" />
+            <button
+              type="button"
+              disabled={undoing}
+              onClick={() => void handleUndo()}
+              className="text-[#93C5FD] hover:text-white disabled:opacity-50 font-medium transition-colors"
+            >
+              {undoing ? '撤销中...' : '撤销'}
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

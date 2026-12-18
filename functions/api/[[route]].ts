@@ -456,6 +456,129 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ students, quizzes });
   }
 
+  // POST /api/gradebook/restore
+  if (path === '/api/gradebook/restore' && method === 'POST') {
+    const body = await readJsonBody<{
+      students?: unknown;
+      quizzes?: unknown;
+    }>(request);
+
+    if (!body || !Array.isArray(body.students) || !Array.isArray(body.quizzes)) {
+      return jsonResponse({ error: '恢复数据格式无效' }, 400);
+    }
+
+    const now = Date.now();
+    const cleanStudents: Array<{
+      id: string;
+      name: string;
+      createdAtMs: number;
+      updatedAtMs: number;
+    }> = [];
+    const validStudentIds = new Set<string>();
+
+    for (const item of body.students.slice(0, 500)) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, unknown>;
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      const name =
+        typeof raw.name === 'string'
+          ? raw.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+          : '';
+      if (!VALID_ID_REGEX.test(id) || !name || validStudentIds.has(id)) {
+        return jsonResponse({ error: '学生恢复数据无效' }, 400);
+      }
+      validStudentIds.add(id);
+      const createdAtMs =
+        typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+          ? raw.createdAtMs
+          : now;
+      const updatedAtMs =
+        typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+          ? raw.updatedAtMs
+          : now;
+      cleanStudents.push({ id, name, createdAtMs, updatedAtMs });
+    }
+
+    const cleanQuizzes: Array<{
+      id: string;
+      title: string;
+      date: string;
+      maxScore: number;
+      scores: Record<string, number>;
+      createdAtMs: number;
+      updatedAtMs: number;
+    }> = [];
+    const seenQuizIds = new Set<string>();
+
+    for (const item of body.quizzes.slice(0, 500)) {
+      if (!item || typeof item !== 'object') continue;
+      const raw = item as Record<string, unknown>;
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      if (!VALID_ID_REGEX.test(id) || seenQuizIds.has(id)) {
+        return jsonResponse({ error: '小测恢复数据无效' }, 400);
+      }
+      const parsed = sanitizeQuizPayload(raw);
+      if ('error' in parsed) {
+        return jsonResponse({ error: parsed.error }, 400);
+      }
+      seenQuizIds.add(id);
+      const createdAtMs =
+        typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
+          ? raw.createdAtMs
+          : now;
+      const updatedAtMs =
+        typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+          ? raw.updatedAtMs
+          : now;
+      cleanQuizzes.push({
+        id,
+        title: parsed.title,
+        date: parsed.date,
+        maxScore: parsed.maxScore,
+        scores: parsed.scores,
+        createdAtMs,
+        updatedAtMs,
+      });
+    }
+
+    const statements: D1PreparedStatement[] = [
+      db.prepare('DELETE FROM scores'),
+      db.prepare('DELETE FROM quizzes'),
+      db.prepare('DELETE FROM students'),
+    ];
+
+    for (const s of cleanStudents) {
+      statements.push(
+        db
+          .prepare(
+            'INSERT INTO students (id, name, is_sample, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+          )
+          .bind(s.id, s.name, s.createdAtMs, s.updatedAtMs),
+      );
+    }
+
+    for (const q of cleanQuizzes) {
+      statements.push(
+        db
+          .prepare(
+            'INSERT INTO quizzes (id, title, date, max_score, is_sample, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+          )
+          .bind(q.id, q.title, q.date, q.maxScore, q.createdAtMs, q.updatedAtMs),
+      );
+      for (const [studentId, score] of Object.entries(q.scores)) {
+        if (!validStudentIds.has(studentId)) continue;
+        statements.push(
+          db
+            .prepare('INSERT INTO scores (quiz_id, student_id, score, updated_at) VALUES (?, ?, ?, ?)')
+            .bind(q.id, studentId, score, q.updatedAtMs),
+        );
+      }
+    }
+
+    await db.batch(statements);
+    return jsonResponse({ ok: true });
+  }
+
   // POST /api/students
   if (path === '/api/students' && method === 'POST') {
     const body = await readJsonBody<{ names?: unknown }>(request);
