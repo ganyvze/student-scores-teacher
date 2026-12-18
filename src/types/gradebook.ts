@@ -1,0 +1,45 @@
+export interface Student {
+  id: string;
+  ownerId: string;
+  name: string;
+  isSample: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface Quiz {
+  id: string;
+  ownerId: string;
+  title: string;
+  date: string; // YYYY-MM-DD
+  maxScore: number;
+  scores: Record<string, number>;
+  isSample: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type ScoreMode = 'raw' | 'percent';
+
+export interface StudentMetrics {
+  latestValue: number | null;
+  latestQuizTitle: string | null;
+  latestMaxScore: number | null;
+  historicalAverage: number | null;
+  highestValue: number | null;
+  deltaFromPrevious: number | null;
+  attendedCount: number;
+  totalQuizCount: number;
+}
+
+export interface ChartPoint {
+  quizId: string;
+  title: string;
+  date: string;
+  maxScore: number;
+  studentScore: number | null;
+  studentPercent: number | null;
+  classAverage: number | null;
+  classPercentAverage: number | null;
+  attendedCount: number;
+}

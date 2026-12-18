@@ -1,0 +1,393 @@
+import { useState, type KeyboardEvent } from 'react';
+import {
+  Download,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  TrendingUp,
+  Users,
+} from 'lucide-react';
+import type { Quiz, Student } from '../types/gradebook';
+import {
+  calculateQuizClassAverage,
+  calculateStudentAverage,
+  generateGradebookCsv,
+  parseScoreInput,
+} from '../utils/gradebookLogic';
+
+interface GradebookTableProps {
+  students: Student[];
+  quizzes: Quiz[];
+  loading: boolean;
+  onOpenStudentManager: () => void;
+  onOpenNewQuiz: () => void;
+  onOpenEditQuiz: (quiz: Quiz) => void;
+  onDeleteQuiz: (quizId: string) => Promise<void>;
+  onUpdateCellScore: (quizId: string, studentId: string, score: number | null) => Promise<void>;
+  onSelectStudentAnalytics: (studentId: string) => void;
+}
+
+interface EditingCell {
+  quizId: string;
+  studentId: string;
+  draft: string;
+  error: string | null;
+}
+
+export function GradebookTable({
+  students,
+  quizzes,
+  loading,
+  onOpenStudentManager,
+  onOpenNewQuiz,
+  onOpenEditQuiz,
+  onDeleteQuiz,
+  onUpdateCellScore,
+  onSelectStudentAnalytics,
+}: GradebookTableProps) {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [editingCell, setEditingCell] = useState<EditingCell | null>(null);
+  const [confirmDeleteQuizId, setConfirmDeleteQuizId] = useState<string | null>(null);
+
+  const filteredStudents = searchQuery.trim()
+    ? students.filter((s) =>
+        s.name.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+      )
+    : students;
+
+  function startEditCell(quiz: Quiz, student: Student) {
+    const current = quiz.scores[student.id];
+    setEditingCell({
+      quizId: quiz.id,
+      studentId: student.id,
+      draft: typeof current === 'number' && Number.isFinite(current) ? String(current) : '',
+      error: null,
+    });
+  }
+
+  async function commitEditCell(quiz: Quiz, studentId: string) {
+    if (!editingCell) return;
+    const parsed = parseScoreInput(editingCell.draft, quiz.maxScore);
+    if (!parsed.valid) {
+      setEditingCell((prev) => (prev ? { ...prev, error: parsed.error ?? '无效分数' } : null));
+      return;
+    }
+
+    const previousVal = quiz.scores[studentId];
+    const normalizedPrev =
+      typeof previousVal === 'number' && Number.isFinite(previousVal) ? previousVal : null;
+
+    setEditingCell(null);
+    if (normalizedPrev === parsed.value) {
+      return;
+    }
+
+    await onUpdateCellScore(quiz.id, studentId, parsed.value);
+  }
+
+  function handleCellKeyDown(
+    quiz: Quiz,
+    studentId: string,
+    e: KeyboardEvent<HTMLInputElement>,
+  ) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void commitEditCell(quiz, studentId);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setEditingCell(null);
+    }
+  }
+
+  function handleExportCsv() {
+    const csvContent = generateGradebookCsv(students, quizzes);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const dateTag = new Date().toISOString().slice(0, 10);
+    link.href = url;
+    link.setAttribute('download', `简记成绩_成绩总表_${dateTag}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
+  if (loading) {
+    return (
+      <div className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-4">
+        <div className="h-5 w-40 bg-[#F1F5F9] rounded animate-pulse" />
+        <div className="space-y-2.5">
+          <div className="h-10 bg-[#F8FAFC] border border-[#F1F5F9] rounded-lg animate-pulse" />
+          <div className="h-10 bg-[#F8FAFC] border border-[#F1F5F9] rounded-lg animate-pulse" />
+          <div className="h-10 bg-[#F8FAFC] border border-[#F1F5F9] rounded-lg animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (students.length === 0 && quizzes.length === 0) {
+    return (
+      <div className="bg-white border border-[#E2E8F0] rounded-xl px-6 py-16 text-center">
+        <div className="max-w-md mx-auto">
+          <h2 className="text-lg font-semibold text-[#0F172A]">
+            开始记录班级小测成绩
+          </h2>
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={onOpenStudentManager}
+              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Users className="w-4 h-4" />
+              导入学生名单
+            </button>
+            <button
+              type="button"
+              onClick={onOpenNewQuiz}
+              className="inline-flex items-center gap-1.5 h-10 px-4 text-sm font-medium text-[#0F172A] bg-white hover:bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4 text-[#64748B]" />
+              新建小测
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Toolbar */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="筛选学生姓名..."
+            aria-label="筛选学生姓名"
+            className="h-9 pl-8 pr-3 w-48 text-sm bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenStudentManager}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Users className="w-3.5 h-3.5 text-[#64748B]" />
+            管理学生
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={students.length === 0}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white hover:bg-[#F8FAFC] disabled:opacity-45 border border-[#E2E8F0] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-[#64748B]" />
+            导出表格
+          </button>
+          <button
+            type="button"
+            onClick={onOpenNewQuiz}
+            className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新建小测
+          </button>
+        </div>
+      </div>
+
+      {/* Matrix Table */}
+      <div className="bg-white border border-[#E2E8F0] rounded-xl overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-sm">
+            <thead>
+              <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0]">
+                <th className="sticky left-0 z-20 bg-[#F8FAFC] text-left font-medium text-xs text-[#475569] px-4 py-3 border-r border-[#E2E8F0] min-w-[116px]">
+                  学生姓名
+                </th>
+                {quizzes.map((quiz) => {
+                  const classAvg = calculateQuizClassAverage(quiz, 'raw');
+                  const isConfirming = confirmDeleteQuizId === quiz.id;
+                  return (
+                    <th
+                      key={quiz.id}
+                      className="text-right font-medium px-3.5 py-3 border-r border-[#F1F5F9] min-w-[144px] align-top"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="text-xs font-semibold text-[#0F172A] truncate text-left">
+                            {quiz.title}
+                          </div>
+
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {isConfirming ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await onDeleteQuiz(quiz.id);
+                                    setConfirmDeleteQuizId(null);
+                                  }}
+                                  className="px-2 py-0.5 text-[11px] font-medium text-white bg-[#DC2626] hover:bg-[#B91C1C] rounded"
+                                >
+                                  删除
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteQuizId(null)}
+                                  className="px-1.5 py-0.5 text-[11px] text-[#64748B] hover:text-[#0F172A]"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenEditQuiz(quiz)}
+                                  aria-label={`编辑小测 ${quiz.title}`}
+                                  className="p-1 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#E2E8F0]/60 rounded transition-colors"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteQuizId(quiz.id)}
+                                  aria-label={`删除小测 ${quiz.title}`}
+                                  className="p-1 text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2] rounded transition-colors"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] font-normal text-[#64748B] font-mono-num text-left whitespace-nowrap">
+                          {quiz.date} · 满分 {quiz.maxScore}
+                        </div>
+                        <div className="text-[11px] font-normal text-[#94A3B8] font-mono-num text-left">
+                          均分 {classAvg !== null ? classAvg : '—'}
+                        </div>
+                      </div>
+                    </th>
+                  );
+                })}
+                <th className="text-right font-medium text-xs text-[#475569] px-4 py-3 min-w-[104px] bg-[#F8FAFC] border-l border-[#E2E8F0]">
+                  历史平均分
+                </th>
+              </tr>
+            </thead>
+
+            <tbody className="divide-y divide-[#F1F5F9]">
+              {filteredStudents.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={quizzes.length + 2}
+                    className="px-4 py-10 text-center text-sm text-[#64748B]"
+                  >
+                    {students.length === 0
+                      ? '暂无学生记录，请点击右上角「管理学生」添加学生。'
+                      : '未找到匹配的学生姓名。'}
+                  </td>
+                </tr>
+              ) : (
+                filteredStudents.map((student) => {
+                  const avg = calculateStudentAverage(student.id, quizzes, 'raw');
+                  return (
+                    <tr
+                      key={student.id}
+                      className="group hover:bg-[#F8FAFC] transition-colors"
+                    >
+                      <td className="sticky left-0 z-10 bg-white group-hover:bg-[#F8FAFC] px-4 py-2.5 border-r border-[#E2E8F0] transition-colors">
+                        <button
+                          type="button"
+                          onClick={() => onSelectStudentAnalytics(student.id)}
+                          className="inline-flex items-center gap-1.5 text-sm font-medium text-[#0F172A] hover:text-[#2563EB] transition-colors text-left"
+                        >
+                          <span>{student.name}</span>
+                          <TrendingUp className="w-3.5 h-3.5 text-[#94A3B8] opacity-0 group-hover:opacity-100 transition-opacity" />
+                        </button>
+                      </td>
+
+                      {quizzes.map((quiz) => {
+                        const score = quiz.scores[student.id];
+                        const hasScore = typeof score === 'number' && Number.isFinite(score);
+                        const isEditing =
+                          editingCell?.quizId === quiz.id &&
+                          editingCell?.studentId === student.id;
+
+                        return (
+                          <td
+                            key={quiz.id}
+                            className="px-2 py-1.5 text-right border-r border-[#F1F5F9] font-mono-num"
+                          >
+                            {isEditing ? (
+                              <div className="flex flex-col items-end">
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  autoFocus
+                                  value={editingCell.draft}
+                                  onFocus={(e) => e.target.select()}
+                                  onChange={(e) =>
+                                    setEditingCell((prev) =>
+                                      prev ? { ...prev, draft: e.target.value, error: null } : null,
+                                    )
+                                  }
+                                  onBlur={() => void commitEditCell(quiz, student.id)}
+                                  onKeyDown={(e) => handleCellKeyDown(quiz, student.id, e)}
+                                  aria-label={`编辑 ${student.name} 在 ${quiz.title} 的得分`}
+                                  placeholder="缺考"
+                                  className={`w-24 h-8 px-2 text-right text-sm font-mono-num bg-white border rounded-md focus:outline-none ${
+                                    editingCell.error
+                                      ? 'border-[#DC2626] bg-[#FEF2F2]'
+                                      : 'border-[#2563EB] ring-2 ring-[#2563EB]/15'
+                                  }`}
+                                />
+                                {editingCell.error && (
+                                  <span className="text-[11px] text-[#DC2626] mt-0.5">
+                                    {editingCell.error}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => startEditCell(quiz, student)}
+                                aria-label={`${student.name} ${quiz.title} 得分 ${
+                                  hasScore ? score : '缺考'
+                                }，点击修改`}
+                                className={`w-full h-8 px-2 rounded-md text-right text-sm transition-colors hover:bg-[#EFF6FF] ${
+                                  hasScore
+                                    ? 'text-[#0F172A] font-medium'
+                                    : 'text-[#94A3B8] font-normal'
+                                }`}
+                              >
+                                {hasScore ? score : '缺考'}
+                              </button>
+                            )}
+                          </td>
+                        );
+                      })}
+
+                      <td className="px-4 py-2.5 text-right font-mono-num font-semibold text-[#0F172A] border-l border-[#E2E8F0] bg-[#F8FAFC]/50">
+                        {avg !== null ? avg : <span className="text-[#94A3B8] font-normal">—</span>}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

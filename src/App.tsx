@@ -1,0 +1,496 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, LogOut } from 'lucide-react';
+import type { Quiz, Student } from './types/gradebook';
+import {
+  QUIZ_MAX_SCORE_LIMIT,
+  QUIZ_TITLE_MAX_LENGTH,
+  roundToOneDecimal,
+  sortQuizzesChronologically,
+  STUDENT_NAME_MAX_LENGTH,
+} from './utils/gradebookLogic';
+import {
+  ApiError,
+  checkBackendHealth,
+  createQuizApi,
+  createStudentsApi,
+  deleteQuizApi,
+  deleteStudentApi,
+  fetchGradebook,
+  fetchSessionStatus,
+  loginWithPassword,
+  logoutSession,
+  renameStudentApi,
+  updateQuizApi,
+  updateQuizCellScoreApi,
+} from './services/apiClient';
+import {
+  loadPreviewGradebook,
+  savePreviewGradebook,
+} from './services/localPreviewStorage';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { PasswordLoginView } from './components/PasswordLoginView';
+import { GradebookTable } from './components/GradebookTable';
+import { AnalyticsView } from './components/AnalyticsView';
+import { StudentManagerModal } from './components/StudentManagerModal';
+import { QuizEntryModal } from './components/QuizEntryModal';
+
+type ActiveTab = 'gradebook' | 'analytics';
+type StorageMode = 'detecting' | 'cloudflare' | 'local';
+
+function GradebookApp() {
+  const [storageMode, setStorageMode] = useState<StorageMode>('detecting');
+  const [passwordConfigured, setPasswordConfigured] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
+
+  const [students, setStudents] = useState<Student[]>([]);
+  const [quizzes, setQuizzes] = useState<Quiz[]>([]);
+  const [dataLoading, setDataLoading] = useState(false);
+  const [apiErrorBanner, setApiErrorBanner] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('gradebook');
+  const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const [studentModalOpen, setStudentModalOpen] = useState(false);
+  const [quizModalOpen, setQuizModalOpen] = useState(false);
+  const [editingQuiz, setEditingQuiz] = useState<Quiz | null>(null);
+  const [savedToastVisible, setSavedToastVisible] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  function showSavedToast() {
+    setSavedToastVisible(true);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setSavedToastVisible(false);
+    }, 2000);
+  }
+
+  const refreshCloudGradebook = useCallback(async () => {
+    setDataLoading(true);
+    setApiErrorBanner(null);
+    try {
+      const data = await fetchGradebook();
+      setStudents(data.students);
+      setQuizzes(data.quizzes);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      setApiErrorBanner(err instanceof Error ? err.message : '读取数据失败，请刷新重试');
+    } finally {
+      setDataLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      const health = await checkBackendHealth();
+      if (cancelled) return;
+
+      if (!health.backendAvailable) {
+        const localData = loadPreviewGradebook();
+        setStudents(localData.students);
+        setQuizzes(localData.quizzes);
+        setStorageMode('local');
+        return;
+      }
+
+      setStorageMode('cloudflare');
+      setPasswordConfigured(health.passwordConfigured);
+
+      try {
+        const session = await fetchSessionStatus();
+        if (cancelled) return;
+        setPasswordConfigured(session.passwordConfigured);
+        setAuthenticated(session.authenticated);
+        if (session.authenticated) {
+          await refreshCloudGradebook();
+        }
+      } catch {
+        if (!cancelled) setAuthenticated(false);
+      }
+    }
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshCloudGradebook]);
+
+  const sortedQuizzes = useMemo(() => sortQuizzesChronologically(quizzes), [quizzes]);
+
+  useEffect(() => {
+    if (
+      students.length > 0 &&
+      (!selectedStudentId || !students.some((s) => s.id === selectedStudentId))
+    ) {
+      setSelectedStudentId(students[0].id);
+    }
+    if (students.length === 0) {
+      setSelectedStudentId(null);
+    }
+  }, [students, selectedStudentId]);
+
+  const commitLocalState = (nextStudents: Student[], nextQuizzes: Quiz[]) => {
+    setStudents(nextStudents);
+    setQuizzes(nextQuizzes);
+    savePreviewGradebook(nextStudents, nextQuizzes);
+    showSavedToast();
+  };
+
+  async function runCloudMutation(task: () => Promise<void>) {
+    setApiErrorBanner(null);
+    try {
+      await task();
+      await refreshCloudGradebook();
+      showSavedToast();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      setApiErrorBanner(err instanceof Error ? err.message : '操作未能保存，请重试');
+      throw err;
+    }
+  }
+
+  async function handlePasswordLogin(password: string) {
+    await loginWithPassword(password);
+    setAuthenticated(true);
+    await refreshCloudGradebook();
+  }
+
+  async function handleLogout() {
+    await logoutSession();
+    setAuthenticated(false);
+    setStudents([]);
+    setQuizzes([]);
+  }
+
+  async function handleAddStudents(names: string[]) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => createStudentsApi(names));
+      return;
+    }
+    const now = Date.now();
+    const added: Student[] = names.map((name, idx) => ({
+      id: `local_stu_${now}_${idx}`,
+      ownerId: 'local',
+      name: name.slice(0, STUDENT_NAME_MAX_LENGTH),
+      isSample: false,
+      createdAtMs: now + idx,
+      updatedAtMs: now + idx,
+    }));
+    commitLocalState([...students, ...added], quizzes);
+  }
+
+  async function handleRenameStudent(studentId: string, newName: string) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => renameStudentApi(studentId, newName));
+      return;
+    }
+    const trimmed = newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
+    const nextStudents = students.map((s) =>
+      s.id === studentId ? { ...s, name: trimmed, updatedAtMs: Date.now() } : s,
+    );
+    commitLocalState(nextStudents, quizzes);
+  }
+
+  async function handleDeleteStudent(studentId: string) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => deleteStudentApi(studentId));
+      return;
+    }
+    const nextStudents = students.filter((s) => s.id !== studentId);
+    const nextQuizzes = quizzes.map((q) => {
+      if (!Object.prototype.hasOwnProperty.call(q.scores, studentId)) return q;
+      const nextScores = { ...q.scores };
+      delete nextScores[studentId];
+      return { ...q, scores: nextScores };
+    });
+    commitLocalState(nextStudents, nextQuizzes);
+  }
+
+  async function handleSaveQuiz(input: {
+    quizId?: string;
+    title: string;
+    date: string;
+    maxScore: number;
+    scores: Record<string, number>;
+  }) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(async () => {
+        if (input.quizId) {
+          await updateQuizApi(input.quizId, input);
+        } else {
+          await createQuizApi(input);
+        }
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const safeMax = Math.min(
+      Math.max(roundToOneDecimal(input.maxScore), 1),
+      QUIZ_MAX_SCORE_LIMIT,
+    );
+    const safeTitle = input.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH);
+    let nextQuizzes: Quiz[];
+    if (input.quizId) {
+      nextQuizzes = quizzes.map((q) =>
+        q.id === input.quizId
+          ? {
+              ...q,
+              title: safeTitle,
+              date: input.date,
+              maxScore: safeMax,
+              scores: input.scores,
+              updatedAtMs: now,
+            }
+          : q,
+      );
+    } else {
+      const created: Quiz = {
+        id: `local_quiz_${now}`,
+        ownerId: 'local',
+        title: safeTitle,
+        date: input.date,
+        maxScore: safeMax,
+        scores: input.scores,
+        isSample: false,
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      nextQuizzes = [...quizzes, created];
+    }
+    commitLocalState(students, nextQuizzes);
+  }
+
+  async function handleDeleteQuiz(quizId: string) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => deleteQuizApi(quizId));
+      return;
+    }
+    commitLocalState(
+      students,
+      quizzes.filter((q) => q.id !== quizId),
+    );
+  }
+
+  async function handleUpdateCellScore(
+    quizId: string,
+    studentId: string,
+    score: number | null,
+  ) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => updateQuizCellScoreApi(quizId, studentId, score));
+      return;
+    }
+
+    const nextQuizzes = quizzes.map((q) => {
+      if (q.id !== quizId) return q;
+      const nextScores = { ...q.scores };
+      if (score === null) {
+        delete nextScores[studentId];
+      } else {
+        nextScores[studentId] = score;
+      }
+      return { ...q, scores: nextScores, updatedAtMs: Date.now() };
+    });
+    commitLocalState(students, nextQuizzes);
+  }
+
+  if (storageMode === 'detecting') {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="text-xs text-[#64748B]">正在连接服务...</div>
+      </div>
+    );
+  }
+
+  if (storageMode === 'cloudflare' && !authenticated) {
+    return (
+      <PasswordLoginView
+        passwordConfigured={passwordConfigured}
+        onLogin={handlePasswordLogin}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
+      {/* Top Navigation Bar */}
+      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
+          {/* Zone 1: Brand Wordmark */}
+          <span className="text-base font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
+            简记成绩
+          </span>
+
+          {/* Zone 2: Dual Tab Navigation (Desktop) */}
+          <nav className="hidden md:flex items-center gap-6 h-full" aria-label="主功能导航">
+            <button
+              type="button"
+              onClick={() => setActiveTab('gradebook')}
+              aria-current={activeTab === 'gradebook' ? 'page' : undefined}
+              className={`h-full inline-flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'gradebook'
+                  ? 'border-[#2563EB] text-[#0F172A]'
+                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              成绩录入与总表
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('analytics')}
+              aria-current={activeTab === 'analytics' ? 'page' : undefined}
+              className={`h-full inline-flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'analytics'
+                  ? 'border-[#2563EB] text-[#0F172A]'
+                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              成绩变化分析
+            </button>
+          </nav>
+
+          {/* Zone 3: Auth Action / Mode Label */}
+          <div className="flex items-center shrink-0">
+            {storageMode === 'cloudflare' ? (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#475569] hover:text-[#0F172A] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5 text-[#64748B]" />
+                退出登录
+              </button>
+            ) : (
+              <span className="text-xs text-[#64748B] whitespace-nowrap">
+                本地预览模式
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Mobile Tab Sub-bar */}
+        <nav
+          className="flex md:hidden border-t border-[#F1F5F9] px-4 gap-6 h-10"
+          aria-label="移动端功能导航"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveTab('gradebook')}
+            aria-current={activeTab === 'gradebook' ? 'page' : undefined}
+            className={`h-full inline-flex items-center text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'gradebook'
+                ? 'border-[#2563EB] text-[#0F172A]'
+                : 'border-transparent text-[#64748B]'
+            }`}
+          >
+            成绩录入与总表
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('analytics')}
+            aria-current={activeTab === 'analytics' ? 'page' : undefined}
+            className={`h-full inline-flex items-center text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'analytics'
+                ? 'border-[#2563EB] text-[#0F172A]'
+                : 'border-transparent text-[#64748B]'
+            }`}
+          >
+            成绩变化分析
+          </button>
+        </nav>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-5">
+        {apiErrorBanner && (
+          <div
+            role="alert"
+            className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] rounded-xl px-4 py-2.5 text-xs"
+          >
+            {apiErrorBanner}
+          </div>
+        )}
+
+        {activeTab === 'gradebook' ? (
+          <GradebookTable
+            students={students}
+            quizzes={sortedQuizzes}
+            loading={storageMode === 'cloudflare' && dataLoading}
+            onOpenStudentManager={() => setStudentModalOpen(true)}
+            onOpenNewQuiz={() => {
+              setEditingQuiz(null);
+              setQuizModalOpen(true);
+            }}
+            onOpenEditQuiz={(quiz) => {
+              setEditingQuiz(quiz);
+              setQuizModalOpen(true);
+            }}
+            onDeleteQuiz={handleDeleteQuiz}
+            onUpdateCellScore={handleUpdateCellScore}
+            onSelectStudentAnalytics={(studentId) => {
+              setSelectedStudentId(studentId);
+              setActiveTab('analytics');
+            }}
+          />
+        ) : (
+          <AnalyticsView
+            students={students}
+            quizzes={sortedQuizzes}
+            selectedStudentId={selectedStudentId}
+            onSelectStudent={(id) => setSelectedStudentId(id)}
+            onGoToGradebook={() => setActiveTab('gradebook')}
+          />
+        )}
+      </main>
+
+      {/* Modals */}
+      <StudentManagerModal
+        isOpen={studentModalOpen}
+        onClose={() => setStudentModalOpen(false)}
+        students={students}
+        onAddStudents={handleAddStudents}
+        onRenameStudent={handleRenameStudent}
+        onDeleteStudent={handleDeleteStudent}
+      />
+
+      <QuizEntryModal
+        isOpen={quizModalOpen}
+        onClose={() => {
+          setQuizModalOpen(false);
+          setEditingQuiz(null);
+        }}
+        students={students}
+        editingQuiz={editingQuiz}
+        onSaveQuiz={handleSaveQuiz}
+      />
+
+      {/* Lightweight Saved Toast */}
+      <div
+        role="status"
+        aria-live="polite"
+        className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-sm transition-all duration-150 pointer-events-none ${
+          savedToastVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'
+        }`}
+      >
+        <Check className="w-3.5 h-3.5 text-[#4ADE80]" />
+        已保存
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <GradebookApp />
+    </ErrorBoundary>
+  );
+}
