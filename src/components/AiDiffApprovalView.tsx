@@ -458,12 +458,6 @@ export function AiDiffApprovalView({
           </table>
         </div>
       </div>
-
-      {!readOnly && (
-        <p className="text-xs text-[var(--text-muted)]">
-          提示：绿色单元格表示即将写入的变更（左侧删除线为原值，右侧绿色为新值）。点击任意分数格可直接微调，留空表示缺考，完成后点击「同意并写入」。
-        </p>
-      )}
     </div>
   );
 }

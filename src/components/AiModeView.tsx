@@ -494,18 +494,20 @@ export function AiModeView({
               </div>
             )}
 
-            {/* Per-turn delete button */}
-            <div className="flex justify-start pt-0.5">
-              <button
-                type="button"
-                onClick={() => handleDeleteTurn(turn.messageIds)}
-                aria-label="删除本轮对话"
-                title="删除本轮对话"
-                className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[var(--text-faint)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            {/* Per-turn delete button: shown only after AI output completes or errors */}
+            {turn.assistant && (
+              <div className="flex justify-start pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleDeleteTurn(turn.messageIds)}
+                  aria-label="删除本轮对话"
+                  title="删除本轮对话"
+                  className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[var(--text-faint)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         ))}
 
@@ -513,7 +515,7 @@ export function AiModeView({
           <div className="flex justify-start">
             <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm bg-[var(--bg-card)] border border-[var(--border-default)] text-xs text-[var(--text-muted)]">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              正在分析并生成变更提案...
+              正在思考...
             </div>
           </div>
         )}
