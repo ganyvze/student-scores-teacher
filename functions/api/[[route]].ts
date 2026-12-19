@@ -1,7 +1,11 @@
 export interface D1Result<T = Record<string, unknown>> {
   results?: T[];
   success: boolean;
-  meta?: Record<string, unknown>;
+  meta?: {
+    last_row_id?: number;
+    changes?: number;
+    [key: string]: unknown;
+  };
 }
 
 export interface D1PreparedStatement {
@@ -34,13 +38,66 @@ interface SessionPayload {
   nonce: string;
 }
 
+interface StudentRow {
+  id: number;
+  name: string;
+  parent_code_hash: string | null;
+  parent_code_salt: string | null;
+  code_version: number | null;
+  parent_enabled: number | null;
+  failed_attempts: number | null;
+  lock_until: number | null;
+  created_at: number | null;
+}
+
+interface QuizRow {
+  id: number;
+  title: string;
+  quiz_date: string;
+  max_score: number;
+  created_at: number | null;
+}
+
+interface ScoreRow {
+  id: number;
+  student_id: number;
+  quiz_id: number;
+  score: number | null;
+  updated_at: number | null;
+}
+
+interface LoginAttemptRow {
+  ip: string;
+  failed_attempts: number | null;
+  lock_until: number | null;
+  updated_at: number | null;
+}
+
 const SESSION_COOKIE_NAME = 'jianji_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const LOGIN_MAX_FAILED_ATTEMPTS = 5;
+const LOGIN_LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+
 const STUDENT_NAME_MAX_LENGTH = 40;
 const QUIZ_TITLE_MAX_LENGTH = 60;
 const QUIZ_MAX_SCORE_LIMIT = 1000;
 const QUIZ_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const NUMERIC_ID_REGEX = /^\d{1,18}$/;
+
+// 32-char charset without confusing characters (0, O, 1, I) -> zero modulo bias with byte % 32
+const PARENT_CODE_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PARENT_CODE_LENGTH = 8;
+const PARENT_CODE_SALT_BYTES = 16;
+
+const REQUIRED_STUDENT_COLUMNS: Array<{ name: string; definition: string }> = [
+  { name: 'parent_code_hash', definition: 'TEXT' },
+  { name: 'parent_code_salt', definition: 'TEXT' },
+  { name: 'code_version', definition: 'INTEGER DEFAULT 1' },
+  { name: 'parent_enabled', definition: 'INTEGER DEFAULT 1' },
+  { name: 'failed_attempts', definition: 'INTEGER DEFAULT 0' },
+  { name: 'lock_until', definition: 'INTEGER' },
+  { name: 'created_at', definition: 'INTEGER' },
+];
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -52,7 +109,7 @@ function jsonResponse(
 ): Response {
   const headers = new Headers({
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
+    'Cache-Control': 'no-store, private',
   });
   if (extraHeaders) {
     for (const [key, value] of Object.entries(extraHeaders)) {
@@ -60,6 +117,46 @@ function jsonResponse(
     }
   }
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+function bytesToLowerHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function normalizeParentCode(code: string): string {
+  return code
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+export function generateParentCode(): string {
+  const bytes = new Uint8Array(PARENT_CODE_LENGTH);
+  crypto.getRandomValues(bytes);
+  let raw = '';
+  for (let i = 0; i < PARENT_CODE_LENGTH; i++) {
+    raw += PARENT_CODE_CHARSET[bytes[i] % PARENT_CODE_CHARSET.length];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+export function generateParentCodeSalt(): string {
+  const bytes = new Uint8Array(PARENT_CODE_SALT_BYTES);
+  crypto.getRandomValues(bytes);
+  return bytesToLowerHex(bytes);
+}
+
+export async function hashParentCode(salt: string, code: string): Promise<string> {
+  const normalizedCode = normalizeParentCode(code);
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`${salt}:${normalizedCode}`),
+  );
+  return bytesToLowerHex(new Uint8Array(digest));
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -238,50 +335,82 @@ function isSameOriginSafeMutation(request: Request): boolean {
   return true;
 }
 
+function getClientIp(request: Request): string {
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim();
+  if (cfIp) return cfIp.slice(0, 64);
+  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  if (forwarded) return forwarded.slice(0, 64);
+  return 'unknown';
+}
+
 export async function ensureSchema(db: D1Database): Promise<void> {
   await db.batch([
     db.prepare(
       `CREATE TABLE IF NOT EXISTS students (
-        id TEXT PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
-        is_sample INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        parent_code_hash TEXT,
+        parent_code_salt TEXT,
+        code_version INTEGER DEFAULT 1,
+        parent_enabled INTEGER DEFAULT 1,
+        failed_attempts INTEGER DEFAULT 0,
+        lock_until INTEGER,
+        created_at INTEGER
       )`,
     ),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS quizzes (
-        id TEXT PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         title TEXT NOT NULL,
-        date TEXT NOT NULL,
-        max_score REAL NOT NULL,
-        is_sample INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        quiz_date TEXT NOT NULL,
+        max_score REAL NOT NULL DEFAULT 100,
+        created_at INTEGER
       )`,
     ),
     db.prepare(
       `CREATE TABLE IF NOT EXISTS scores (
-        quiz_id TEXT NOT NULL,
-        student_id TEXT NOT NULL,
-        score REAL NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (quiz_id, student_id),
-        FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE,
-        FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL,
+        quiz_id INTEGER NOT NULL,
+        score REAL,
+        updated_at INTEGER,
+        UNIQUE(student_id, quiz_id)
+      )`,
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS login_attempts (
+        ip TEXT PRIMARY KEY,
+        failed_attempts INTEGER DEFAULT 0,
+        lock_until INTEGER,
+        updated_at INTEGER
       )`,
     ),
   ]);
+
+  // Auto-migrate legacy students tables by checking PRAGMA table_info(students)
+  const pragmaRes = await db
+    .prepare('PRAGMA table_info(students)')
+    .all<{ name: string }>();
+  const existingColumns = new Set((pragmaRes.results ?? []).map((col) => col.name));
+
+  for (const col of REQUIRED_STUDENT_COLUMNS) {
+    if (!existingColumns.has(col.name)) {
+      await db
+        .prepare(`ALTER TABLE students ADD COLUMN ${col.name} ${col.definition}`)
+        .run();
+    }
+  }
 }
 
 function roundToOneDecimal(val: number): number {
   return Math.round(val * 10) / 10;
 }
 
-function generateId(prefix: string): string {
-  const bytes = new Uint8Array(6);
-  crypto.getRandomValues(bytes);
-  return `${prefix}_${Date.now()}_${toBase64Url(bytes)}`;
+function parsePositiveIntId(raw: string): number | null {
+  if (!NUMERIC_ID_REGEX.test(raw)) return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num;
 }
 
 async function readJsonBody<T>(request: Request): Promise<T | null> {
@@ -300,12 +429,13 @@ function sanitizeQuizPayload(
     scores?: unknown;
   },
 ) {
-  const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH) : '';
+  const title =
+    typeof raw.title === 'string' ? raw.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH) : '';
   const date = typeof raw.date === 'string' ? raw.date.trim() : '';
   const maxScoreRaw = Number(raw.maxScore);
 
   if (!title) {
-    return { error: '请填写小测名称' } as const;
+    return { error: '请填写名称' } as const;
   }
   if (!QUIZ_DATE_REGEX.test(date)) {
     return { error: '日期格式无效，需为 YYYY-MM-DD' } as const;
@@ -314,16 +444,17 @@ function sanitizeQuizPayload(
     return { error: `满分需在 1 至 ${QUIZ_MAX_SCORE_LIMIT} 之间` } as const;
   }
   const maxScore = roundToOneDecimal(maxScoreRaw);
-  const cleanScores: Record<string, number> = {};
+  const cleanScores: Record<number, number> = {};
 
   if (raw.scores && typeof raw.scores === 'object' && !Array.isArray(raw.scores)) {
     for (const [sid, val] of Object.entries(raw.scores as Record<string, unknown>)) {
-      if (!VALID_ID_REGEX.test(sid)) continue;
+      const studentId = parsePositiveIntId(sid);
+      if (studentId === null) continue;
       if (typeof val === 'number' && Number.isFinite(val)) {
         if (val < 0 || val > maxScore) {
           return { error: `学生分数需在 0 至 ${maxScore} 之间` } as const;
         }
-        cleanScores[sid] = roundToOneDecimal(val);
+        cleanScores[studentId] = roundToOneDecimal(val);
       }
     }
   }
@@ -361,7 +492,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ authenticated, passwordConfigured });
   }
 
-  // 3. Login with ACCESS_PASSWORD
+  // 3. Login with ACCESS_PASSWORD (with IP rate limiting stored in login_attempts using Date.now() ms)
   if (path === '/api/auth/login' && method === 'POST') {
     if (!passwordConfigured) {
       return jsonResponse(
@@ -369,17 +500,77 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         503,
       );
     }
+
     const body = await readJsonBody<{ password?: unknown }>(request);
     const inputPassword = typeof body?.password === 'string' ? body.password : '';
     if (!inputPassword) {
       return jsonResponse({ error: '请输入访问密码' }, 400);
     }
+
+    const now = Date.now();
+    const clientIp = getClientIp(request);
+
+    if (env.DB) {
+      await ensureSchema(env.DB);
+      const attempt = await env.DB
+        .prepare('SELECT ip, failed_attempts, lock_until, updated_at FROM login_attempts WHERE ip = ?')
+        .bind(clientIp)
+        .first<LoginAttemptRow>();
+
+      if (attempt && typeof attempt.lock_until === 'number' && attempt.lock_until > now) {
+        const waitMinutes = Math.max(1, Math.ceil((attempt.lock_until - now) / 60000));
+        return jsonResponse(
+          { error: `尝试次数过多，请 ${waitMinutes} 分钟后再试` },
+          429,
+        );
+      }
+    }
+
     const matches = await timingSafeEqualStrings(inputPassword, configuredPassword);
     if (!matches) {
+      if (env.DB) {
+        const current = await env.DB
+          .prepare('SELECT ip, failed_attempts, lock_until, updated_at FROM login_attempts WHERE ip = ?')
+          .bind(clientIp)
+          .first<LoginAttemptRow>();
+        const prevFailed =
+          current && (!current.lock_until || current.lock_until <= now)
+            ? Number(current.failed_attempts ?? 0)
+            : 0;
+        const nextFailed = prevFailed + 1;
+        const nextLockUntil =
+          nextFailed >= LOGIN_MAX_FAILED_ATTEMPTS ? now + LOGIN_LOCK_DURATION_MS : null;
+
+        await env.DB
+          .prepare(
+            `INSERT INTO login_attempts (ip, failed_attempts, lock_until, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(ip) DO UPDATE SET
+               failed_attempts = excluded.failed_attempts,
+               lock_until = excluded.lock_until,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(clientIp, nextFailed, nextLockUntil, now)
+          .run();
+
+        if (nextLockUntil) {
+          return jsonResponse(
+            { error: '密码连续错误次数过多，已锁定 15 分钟' },
+            429,
+          );
+        }
+      }
       return jsonResponse({ error: '访问密码不正确，请重试' }, 401);
     }
 
-    const token = await createSessionToken(env);
+    if (env.DB) {
+      await env.DB
+        .prepare('DELETE FROM login_attempts WHERE ip = ?')
+        .bind(clientIp)
+        .run();
+    }
+
+    const token = await createSessionToken(env, now);
     const cookieHeader = buildSessionCookieHeader(request, token, Math.floor(SESSION_TTL_MS / 1000));
     return jsonResponse({ ok: true, authenticated: true }, 200, {
       'Set-Cookie': cookieHeader,
@@ -408,55 +599,84 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const db = env.DB;
   await ensureSchema(db);
 
-  // GET /api/gradebook
+  // GET /api/gradebook (never returns parent_code_hash or parent_code_salt)
   if (path === '/api/gradebook' && method === 'GET') {
+    const now = Date.now();
     const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
       db
-        .prepare('SELECT id, name, is_sample, created_at, updated_at FROM students ORDER BY created_at ASC')
-        .all<{ id: string; name: string; is_sample: number; created_at: number; updated_at: number }>(),
+        .prepare(
+          `SELECT id, name, parent_code_hash, parent_code_salt, code_version,
+                  parent_enabled, failed_attempts, lock_until, created_at
+           FROM students
+           ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
+        )
+        .all<StudentRow>(),
       db
-        .prepare('SELECT id, title, date, max_score, is_sample, created_at, updated_at FROM quizzes ORDER BY date ASC, created_at ASC')
-        .all<{ id: string; title: string; date: string; max_score: number; is_sample: number; created_at: number; updated_at: number }>(),
+        .prepare(
+          `SELECT id, title, quiz_date, max_score, created_at
+           FROM quizzes
+           ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC`,
+        )
+        .all<QuizRow>(),
       db
-        .prepare('SELECT quiz_id, student_id, score FROM scores')
-        .all<{ quiz_id: string; student_id: string; score: number }>(),
+        .prepare('SELECT id, student_id, quiz_id, score, updated_at FROM scores')
+        .all<ScoreRow>(),
     ]);
 
     const scoreMapByQuiz = new Map<string, Record<string, number>>();
     for (const row of scoresRes.results ?? []) {
-      let bucket = scoreMapByQuiz.get(row.quiz_id);
+      if (row.score === null || row.score === undefined) continue;
+      const numeric = Number(row.score);
+      if (!Number.isFinite(numeric)) continue;
+      const quizKey = String(row.quiz_id);
+      const studentKey = String(row.student_id);
+      let bucket = scoreMapByQuiz.get(quizKey);
       if (!bucket) {
         bucket = {};
-        scoreMapByQuiz.set(row.quiz_id, bucket);
+        scoreMapByQuiz.set(quizKey, bucket);
       }
-      bucket[row.student_id] = Number(row.score);
+      bucket[studentKey] = numeric;
     }
 
-    const students = (studentsRes.results ?? []).map((row) => ({
-      id: row.id,
-      ownerId: 'd1',
-      name: row.name,
-      isSample: Boolean(row.is_sample),
-      createdAtMs: Number(row.created_at),
-      updatedAtMs: Number(row.updated_at),
-    }));
+    const students = (studentsRes.results ?? []).map((row) => {
+      const hasParentCode = Boolean(row.parent_code_hash && row.parent_code_salt);
+      const createdAtMs = Number(row.created_at ?? now);
+      return {
+        id: String(row.id),
+        ownerId: 'd1',
+        name: row.name,
+        isSample: false,
+        hasParentCode,
+        parentEnabled: row.parent_enabled === null || row.parent_enabled === undefined
+          ? true
+          : Number(row.parent_enabled) !== 0,
+        codeVersion: Number(row.code_version ?? 1),
+        isParentLocked: Boolean(row.lock_until && Number(row.lock_until) > now),
+        createdAtMs,
+        updatedAtMs: createdAtMs,
+      };
+    });
 
-    const quizzes = (quizzesRes.results ?? []).map((row) => ({
-      id: row.id,
-      ownerId: 'd1',
-      title: row.title,
-      date: row.date,
-      maxScore: Number(row.max_score),
-      scores: scoreMapByQuiz.get(row.id) ?? {},
-      isSample: Boolean(row.is_sample),
-      createdAtMs: Number(row.created_at),
-      updatedAtMs: Number(row.updated_at),
-    }));
+    const quizzes = (quizzesRes.results ?? []).map((row) => {
+      const quizKey = String(row.id);
+      const createdAtMs = Number(row.created_at ?? now);
+      return {
+        id: quizKey,
+        ownerId: 'd1',
+        title: row.title,
+        date: row.quiz_date,
+        maxScore: Number(row.max_score),
+        scores: scoreMapByQuiz.get(quizKey) ?? {},
+        isSample: false,
+        createdAtMs,
+        updatedAtMs: createdAtMs,
+      };
+    });
 
     return jsonResponse({ students, quizzes });
   }
 
-  // POST /api/gradebook/restore
+  // POST /api/gradebook/restore (preserves existing parent_code_* credentials!)
   if (path === '/api/gradebook/restore' && method === 'POST') {
     const body = await readJsonBody<{
       students?: unknown;
@@ -467,54 +687,69 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '恢复数据格式无效' }, 400);
     }
 
+    const existingRes = await db
+      .prepare(
+        `SELECT id, name, parent_code_hash, parent_code_salt, code_version,
+                parent_enabled, failed_attempts, lock_until, created_at
+         FROM students`,
+      )
+      .all<StudentRow>();
+    const credsById = new Map<number, StudentRow>();
+    const credsByName = new Map<string, StudentRow>();
+    for (const row of existingRes.results ?? []) {
+      credsById.set(Number(row.id), row);
+      credsByName.set(row.name.trim(), row);
+    }
+
     const now = Date.now();
     const cleanStudents: Array<{
-      id: string;
+      id: number;
       name: string;
       createdAtMs: number;
-      updatedAtMs: number;
+      creds: StudentRow | null;
     }> = [];
-    const validStudentIds = new Set<string>();
+    const validStudentIds = new Set<number>();
+    const seenNames = new Set<string>();
 
     for (const item of body.students.slice(0, 500)) {
       if (!item || typeof item !== 'object') continue;
       const raw = item as Record<string, unknown>;
-      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      const id = typeof raw.id === 'string' ? parsePositiveIntId(raw.id.trim()) : null;
       const name =
         typeof raw.name === 'string'
           ? raw.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
           : '';
-      if (!VALID_ID_REGEX.test(id) || !name || validStudentIds.has(id)) {
+      if (id === null || !name || validStudentIds.has(id)) {
         return jsonResponse({ error: '学生恢复数据无效' }, 400);
       }
+      if (seenNames.has(name)) {
+        return jsonResponse({ error: '已存在同名学生' }, 409);
+      }
       validStudentIds.add(id);
+      seenNames.add(name);
       const createdAtMs =
         typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
-          ? raw.createdAtMs
+          ? Math.trunc(raw.createdAtMs)
           : now;
-      const updatedAtMs =
-        typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
-          ? raw.updatedAtMs
-          : now;
-      cleanStudents.push({ id, name, createdAtMs, updatedAtMs });
+      const creds = credsById.get(id) ?? credsByName.get(name) ?? null;
+      cleanStudents.push({ id, name, createdAtMs, creds });
     }
 
     const cleanQuizzes: Array<{
-      id: string;
+      id: number;
       title: string;
       date: string;
       maxScore: number;
-      scores: Record<string, number>;
+      scores: Record<number, number>;
       createdAtMs: number;
-      updatedAtMs: number;
     }> = [];
-    const seenQuizIds = new Set<string>();
+    const seenQuizIds = new Set<number>();
 
     for (const item of body.quizzes.slice(0, 500)) {
       if (!item || typeof item !== 'object') continue;
       const raw = item as Record<string, unknown>;
-      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-      if (!VALID_ID_REGEX.test(id) || seenQuizIds.has(id)) {
+      const id = typeof raw.id === 'string' ? parsePositiveIntId(raw.id.trim()) : null;
+      if (id === null || seenQuizIds.has(id)) {
         return jsonResponse({ error: '小测恢复数据无效' }, 400);
       }
       const parsed = sanitizeQuizPayload(raw);
@@ -524,11 +759,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       seenQuizIds.add(id);
       const createdAtMs =
         typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
-          ? raw.createdAtMs
-          : now;
-      const updatedAtMs =
-        typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
-          ? raw.updatedAtMs
+          ? Math.trunc(raw.createdAtMs)
           : now;
       cleanQuizzes.push({
         id,
@@ -537,7 +768,6 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         maxScore: parsed.maxScore,
         scores: parsed.scores,
         createdAtMs,
-        updatedAtMs,
       });
     }
 
@@ -551,9 +781,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       statements.push(
         db
           .prepare(
-            'INSERT INTO students (id, name, is_sample, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+            `INSERT INTO students (
+               id, name, parent_code_hash, parent_code_salt,
+               code_version, parent_enabled, failed_attempts, lock_until, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .bind(s.id, s.name, s.createdAtMs, s.updatedAtMs),
+          .bind(
+            s.id,
+            s.name,
+            s.creds?.parent_code_hash ?? null,
+            s.creds?.parent_code_salt ?? null,
+            s.creds?.code_version ?? 1,
+            s.creds?.parent_enabled ?? 1,
+            s.creds?.failed_attempts ?? 0,
+            s.creds?.lock_until ?? null,
+            s.createdAtMs,
+          ),
       );
     }
 
@@ -561,16 +804,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       statements.push(
         db
           .prepare(
-            'INSERT INTO quizzes (id, title, date, max_score, is_sample, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+            'INSERT INTO quizzes (id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)',
           )
-          .bind(q.id, q.title, q.date, q.maxScore, q.createdAtMs, q.updatedAtMs),
+          .bind(q.id, q.title, q.date, q.maxScore, q.createdAtMs),
       );
-      for (const [studentId, score] of Object.entries(q.scores)) {
+      for (const [sidStr, score] of Object.entries(q.scores)) {
+        const studentId = Number(sidStr);
         if (!validStudentIds.has(studentId)) continue;
         statements.push(
           db
-            .prepare('INSERT INTO scores (quiz_id, student_id, score, updated_at) VALUES (?, ?, ?, ?)')
-            .bind(q.id, studentId, score, q.updatedAtMs),
+            .prepare(
+              'INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, ?, ?)',
+            )
+            .bind(studentId, q.id, score, now),
         );
       }
     }
@@ -579,55 +825,242 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true });
   }
 
-  // POST /api/students
+  // POST /api/students/parent-codes/batch
+  if (path === '/api/students/parent-codes/batch' && method === 'POST') {
+    const unsetRes = await db
+      .prepare(
+        `SELECT id, name, code_version
+         FROM students
+         WHERE parent_code_hash IS NULL OR parent_code_hash = ''
+            OR parent_code_salt IS NULL OR parent_code_salt = ''
+         ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
+      )
+      .all<{ id: number; name: string; code_version: number | null }>();
+
+    const targets = unsetRes.results ?? [];
+    if (targets.length === 0) {
+      return jsonResponse({ ok: true, items: [] });
+    }
+
+    const statements: D1PreparedStatement[] = [];
+    const items: Array<{
+      studentId: string;
+      name: string;
+      code: string;
+      codeVersion: number;
+    }> = [];
+
+    for (const row of targets) {
+      const code = generateParentCode();
+      const salt = generateParentCodeSalt();
+      const hash = await hashParentCode(salt, code);
+      const nextVersion = Number(row.code_version ?? 0) + 1;
+
+      statements.push(
+        db
+          .prepare(
+            `UPDATE students
+             SET parent_code_hash = ?,
+                 parent_code_salt = ?,
+                 code_version = COALESCE(code_version, 0) + 1,
+                 failed_attempts = 0,
+                 lock_until = NULL,
+                 parent_enabled = 1
+             WHERE id = ?`,
+          )
+          .bind(hash, salt, row.id),
+      );
+      items.push({
+        studentId: String(row.id),
+        name: row.name,
+        code,
+        codeVersion: nextVersion,
+      });
+    }
+
+    await db.batch(statements);
+    return jsonResponse({ ok: true, items });
+  }
+
+  // POST /api/students (enforces trimmed unique student names)
   if (path === '/api/students' && method === 'POST') {
     const body = await readJsonBody<{ names?: unknown }>(request);
     const rawNames = Array.isArray(body?.names) ? body.names : [];
-    const cleanNames = rawNames
+    const trimmedInput = rawNames
       .filter((n): n is string => typeof n === 'string')
       .map((n) => n.trim().slice(0, STUDENT_NAME_MAX_LENGTH))
       .filter((n) => n.length > 0)
       .slice(0, 200);
 
-    if (cleanNames.length === 0) {
+    if (trimmedInput.length === 0) {
       return jsonResponse({ error: '请提供至少一位有效学生姓名' }, 400);
     }
 
+    const existingRes = await db
+      .prepare('SELECT name FROM students')
+      .all<{ name: string }>();
+    const existingSet = new Set((existingRes.results ?? []).map((r) => r.name.trim()));
+    const seenInBatch = new Set<string>();
+    const uniqueNewNames: string[] = [];
+
+    for (const name of trimmedInput) {
+      if (existingSet.has(name) || seenInBatch.has(name)) {
+        continue;
+      }
+      seenInBatch.add(name);
+      uniqueNewNames.push(name);
+    }
+
+    if (uniqueNewNames.length === 0) {
+      return jsonResponse({ error: '已存在同名学生' }, 409);
+    }
+
     const now = Date.now();
-    const statements: D1PreparedStatement[] = [];
-    const created: Array<{ id: string; name: string }> = [];
+    const statements: D1PreparedStatement[] = uniqueNewNames.map((name, idx) =>
+      db
+        .prepare(
+          `INSERT INTO students (
+             name, code_version, parent_enabled, failed_attempts, lock_until, created_at
+           ) VALUES (?, 1, 1, 0, NULL, ?)`,
+        )
+        .bind(name, now + idx),
+    );
 
-    cleanNames.forEach((name, idx) => {
-      const id = generateId('stu');
-      const ts = now + idx;
-      created.push({ id, name });
-      statements.push(
-        db
-          .prepare('INSERT INTO students (id, name, is_sample, created_at, updated_at) VALUES (?, ?, 0, ?, ?)')
-          .bind(id, name, ts, ts),
-      );
+    const results = await db.batch(statements);
+    const created = uniqueNewNames.map((name, idx) => ({
+      id: String(results[idx]?.meta?.last_row_id ?? idx + 1),
+      name,
+    }));
+
+    return jsonResponse(
+      {
+        ok: true,
+        created,
+        skippedDuplicates: trimmedInput.length - uniqueNewNames.length,
+      },
+      201,
+    );
+  }
+
+  // POST /api/students/:id/parent-code (single generate / reset)
+  const parentCodeMatch = path.match(/^\/api\/students\/(\d{1,18})\/parent-code$/);
+  if (parentCodeMatch && method === 'POST') {
+    const studentId = parsePositiveIntId(parentCodeMatch[1]);
+    if (studentId === null) {
+      return jsonResponse({ error: '无效的学生 ID' }, 400);
+    }
+
+    const existing = await db
+      .prepare('SELECT id, name, code_version FROM students WHERE id = ?')
+      .bind(studentId)
+      .first<{ id: number; name: string; code_version: number | null }>();
+
+    if (!existing) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+
+    const code = generateParentCode();
+    const salt = generateParentCodeSalt();
+    const hash = await hashParentCode(salt, code);
+    const nextVersion = Number(existing.code_version ?? 0) + 1;
+
+    await db
+      .prepare(
+        `UPDATE students
+         SET parent_code_hash = ?,
+             parent_code_salt = ?,
+             code_version = COALESCE(code_version, 0) + 1,
+             failed_attempts = 0,
+             lock_until = NULL,
+             parent_enabled = 1
+         WHERE id = ?`,
+      )
+      .bind(hash, salt, studentId)
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      studentId: String(studentId),
+      name: existing.name,
+      code,
+      codeVersion: nextVersion,
+      hasParentCode: true,
+      parentEnabled: true,
     });
+  }
 
-    await db.batch(statements);
-    return jsonResponse({ ok: true, created }, 201);
+  // PATCH /api/students/:id/parent-status (enable / disable parent access)
+  const parentStatusMatch = path.match(/^\/api\/students\/(\d{1,18})\/parent-status$/);
+  if (parentStatusMatch && method === 'PATCH') {
+    const studentId = parsePositiveIntId(parentStatusMatch[1]);
+    if (studentId === null) {
+      return jsonResponse({ error: '无效的学生 ID' }, 400);
+    }
+
+    const body = await readJsonBody<{ enabled?: unknown }>(request);
+    if (typeof body?.enabled !== 'boolean') {
+      return jsonResponse({ error: '请提供有效的启用状态' }, 400);
+    }
+
+    const existing = await db
+      .prepare('SELECT id, parent_code_hash, parent_code_salt FROM students WHERE id = ?')
+      .bind(studentId)
+      .first<{ id: number; parent_code_hash: string | null; parent_code_salt: string | null }>();
+
+    if (!existing) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+    if (!existing.parent_code_hash || !existing.parent_code_salt) {
+      return jsonResponse({ error: '请先为该学生生成家长访问码' }, 400);
+    }
+
+    const enabledInt = body.enabled ? 1 : 0;
+    await db
+      .prepare('UPDATE students SET parent_enabled = ? WHERE id = ?')
+      .bind(enabledInt, studentId)
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      studentId: String(studentId),
+      parentEnabled: body.enabled,
+    });
   }
 
   // PATCH or DELETE /api/students/:id
-  const studentMatch = path.match(/^\/api\/students\/([a-zA-Z0-9_-]{1,128})$/);
+  const studentMatch = path.match(/^\/api\/students\/(\d{1,18})$/);
   if (studentMatch) {
-    const studentId = studentMatch[1];
+    const studentId = parsePositiveIntId(studentMatch[1]);
+    if (studentId === null) {
+      return jsonResponse({ error: '无效的学生 ID' }, 400);
+    }
+
     if (method === 'PATCH') {
       const body = await readJsonBody<{ name?: unknown }>(request);
-      const name = typeof body?.name === 'string' ? body.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH) : '';
+      const name =
+        typeof body?.name === 'string'
+          ? body.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+          : '';
       if (!name) {
         return jsonResponse({ error: '学生姓名不能为空' }, 400);
       }
+
+      const duplicate = await db
+        .prepare('SELECT id FROM students WHERE TRIM(name) = ? AND id != ?')
+        .bind(name, studentId)
+        .first<{ id: number }>();
+
+      if (duplicate) {
+        return jsonResponse({ error: '已存在同名学生' }, 409);
+      }
+
       await db
-        .prepare('UPDATE students SET name = ?, updated_at = ? WHERE id = ?')
-        .bind(name, Date.now(), studentId)
+        .prepare('UPDATE students SET name = ? WHERE id = ?')
+        .bind(name, studentId)
         .run();
       return jsonResponse({ ok: true });
     }
+
     if (method === 'DELETE') {
       await db.batch([
         db.prepare('DELETE FROM scores WHERE student_id = ?').bind(studentId),
@@ -652,35 +1085,50 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: parsed.error }, 400);
     }
 
-    const id = generateId('quiz');
     const now = Date.now();
-    const statements: D1PreparedStatement[] = [
-      db
-        .prepare(
-          'INSERT INTO quizzes (id, title, date, max_score, is_sample, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
-        )
-        .bind(id, parsed.title, parsed.date, parsed.maxScore, now, now),
-    ];
+    const insertRes = await db
+      .prepare(
+        'INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)',
+      )
+      .bind(parsed.title, parsed.date, parsed.maxScore, now)
+      .run();
 
-    for (const [studentId, score] of Object.entries(parsed.scores)) {
-      statements.push(
+    const quizId = Number(insertRes.meta?.last_row_id ?? 0);
+    const scoreStatements: D1PreparedStatement[] = [];
+    for (const [sidStr, score] of Object.entries(parsed.scores)) {
+      scoreStatements.push(
         db
-          .prepare('INSERT INTO scores (quiz_id, student_id, score, updated_at) VALUES (?, ?, ?, ?)')
-          .bind(id, studentId, score, now),
+          .prepare(
+            `INSERT INTO scores (student_id, quiz_id, score, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(student_id, quiz_id)
+             DO UPDATE SET score = excluded.score, updated_at = excluded.updated_at`,
+          )
+          .bind(Number(sidStr), quizId, score, now),
       );
     }
 
-    await db.batch(statements);
-    return jsonResponse({ ok: true, id }, 201);
+    if (scoreStatements.length > 0) {
+      await db.batch(scoreStatements);
+    }
+
+    return jsonResponse({ ok: true, id: String(quizId) }, 201);
   }
 
-  // PATCH /api/quizzes/:id/score
-  const scoreMatch = path.match(/^\/api\/quizzes\/([a-zA-Z0-9_-]{1,128})\/score$/);
+  // PATCH /api/quizzes/:id/score (NULL represents absent)
+  const scoreMatch = path.match(/^\/api\/quizzes\/(\d{1,18})\/score$/);
   if (scoreMatch && method === 'PATCH') {
-    const quizId = scoreMatch[1];
+    const quizId = parsePositiveIntId(scoreMatch[1]);
+    if (quizId === null) {
+      return jsonResponse({ error: '无效的小测 ID' }, 400);
+    }
+
     const body = await readJsonBody<{ studentId?: unknown; score?: unknown }>(request);
-    const studentId = typeof body?.studentId === 'string' ? body.studentId.trim() : '';
-    if (!VALID_ID_REGEX.test(studentId)) {
+    const studentId =
+      typeof body?.studentId === 'string'
+        ? parsePositiveIntId(body.studentId.trim())
+        : null;
+    if (studentId === null) {
       return jsonResponse({ error: '无效的学生 ID' }, 400);
     }
 
@@ -693,10 +1141,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '小测不存在' }, 404);
     }
 
+    const now = Date.now();
     if (body?.score === null) {
       await db
-        .prepare('DELETE FROM scores WHERE quiz_id = ? AND student_id = ?')
-        .bind(quizId, studentId)
+        .prepare(
+          `INSERT INTO scores (student_id, quiz_id, score, updated_at)
+           VALUES (?, ?, NULL, ?)
+           ON CONFLICT(student_id, quiz_id)
+           DO UPDATE SET score = NULL, updated_at = excluded.updated_at`,
+        )
+        .bind(studentId, quizId, now)
         .run();
       return jsonResponse({ ok: true });
     }
@@ -710,21 +1164,25 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const cleanScore = roundToOneDecimal(numericScore);
     await db
       .prepare(
-        `INSERT INTO scores (quiz_id, student_id, score, updated_at)
+        `INSERT INTO scores (student_id, quiz_id, score, updated_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(quiz_id, student_id)
+         ON CONFLICT(student_id, quiz_id)
          DO UPDATE SET score = excluded.score, updated_at = excluded.updated_at`,
       )
-      .bind(quizId, studentId, cleanScore, Date.now())
+      .bind(studentId, quizId, cleanScore, now)
       .run();
 
     return jsonResponse({ ok: true });
   }
 
   // PUT or DELETE /api/quizzes/:id
-  const quizMatch = path.match(/^\/api\/quizzes\/([a-zA-Z0-9_-]{1,128})$/);
+  const quizMatch = path.match(/^\/api\/quizzes\/(\d{1,18})$/);
   if (quizMatch) {
-    const quizId = quizMatch[1];
+    const quizId = parsePositiveIntId(quizMatch[1]);
+    if (quizId === null) {
+      return jsonResponse({ error: '无效的小测 ID' }, 400);
+    }
+
     if (method === 'PUT') {
       const body = await readJsonBody<{
         title?: unknown;
@@ -742,16 +1200,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const now = Date.now();
       const statements: D1PreparedStatement[] = [
         db
-          .prepare('UPDATE quizzes SET title = ?, date = ?, max_score = ?, updated_at = ? WHERE id = ?')
-          .bind(parsed.title, parsed.date, parsed.maxScore, now, quizId),
+          .prepare('UPDATE quizzes SET title = ?, quiz_date = ?, max_score = ? WHERE id = ?')
+          .bind(parsed.title, parsed.date, parsed.maxScore, quizId),
         db.prepare('DELETE FROM scores WHERE quiz_id = ?').bind(quizId),
       ];
 
-      for (const [studentId, score] of Object.entries(parsed.scores)) {
+      for (const [sidStr, score] of Object.entries(parsed.scores)) {
         statements.push(
           db
-            .prepare('INSERT INTO scores (quiz_id, student_id, score, updated_at) VALUES (?, ?, ?, ?)')
-            .bind(quizId, studentId, score, now),
+            .prepare(
+              'INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, ?, ?)',
+            )
+            .bind(Number(sidStr), quizId, score, now),
         );
       }
 

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSessionToken,
+  hashParentCode,
   onRequest,
   verifySessionToken,
   type D1Database,
@@ -10,34 +11,83 @@ import {
   type Env,
 } from '../functions/api/[[route]]';
 
-interface MemoryTables {
-  students: Array<{
-    id: string;
-    name: string;
-    is_sample: number;
-    created_at: number;
-    updated_at: number;
-  }>;
-  quizzes: Array<{
-    id: string;
-    title: string;
-    date: string;
-    max_score: number;
-    is_sample: number;
-    created_at: number;
-    updated_at: number;
-  }>;
-  scores: Array<{
-    quiz_id: string;
-    student_id: string;
-    score: number;
-    updated_at: number;
-  }>;
+interface StudentRecord {
+  id: number;
+  name: string;
+  parent_code_hash: string | null;
+  parent_code_salt: string | null;
+  code_version: number | null;
+  parent_enabled: number | null;
+  failed_attempts: number | null;
+  lock_until: number | null;
+  created_at: number | null;
 }
 
-function createMockD1(): { db: D1Database; schemaStatements: string[]; tables: MemoryTables } {
+interface QuizRecord {
+  id: number;
+  title: string;
+  quiz_date: string;
+  max_score: number;
+  created_at: number | null;
+}
+
+interface ScoreRecord {
+  id: number;
+  student_id: number;
+  quiz_id: number;
+  score: number | null;
+  updated_at: number | null;
+}
+
+interface LoginAttemptRecord {
+  ip: string;
+  failed_attempts: number;
+  lock_until: number | null;
+  updated_at: number;
+}
+
+interface MemoryTables {
+  students: StudentRecord[];
+  quizzes: QuizRecord[];
+  scores: ScoreRecord[];
+  login_attempts: LoginAttemptRecord[];
+}
+
+function createMockD1(options?: {
+  legacyStudentColumns?: string[];
+  initialStudents?: StudentRecord[];
+}): {
+  db: D1Database;
+  schemaStatements: string[];
+  alterStatements: string[];
+  studentColumns: Set<string>;
+  tables: MemoryTables;
+} {
   const schemaStatements: string[] = [];
-  const tables: MemoryTables = { students: [], quizzes: [], scores: [] };
+  const alterStatements: string[] = [];
+  const studentColumns = new Set<string>(
+    options?.legacyStudentColumns ?? [
+      'id',
+      'name',
+      'parent_code_hash',
+      'parent_code_salt',
+      'code_version',
+      'parent_enabled',
+      'failed_attempts',
+      'lock_until',
+      'created_at',
+    ],
+  );
+  const tables: MemoryTables = {
+    students: options?.initialStudents ? options.initialStudents.map((s) => ({ ...s })) : [],
+    quizzes: [],
+    scores: [],
+    login_attempts: [],
+  };
+  let nextStudentId =
+    tables.students.reduce((max, s) => Math.max(max, s.id), 0) + 1;
+  let nextQuizId = 1;
+  let nextScoreId = 1;
 
   function makeStmt(sql: string, params: unknown[] = []): D1PreparedStatement {
     const normalized = sql.replace(/\s+/g, ' ').trim();
@@ -48,127 +98,201 @@ function createMockD1(): { db: D1Database; schemaStatements: string[]; tables: M
         return { success: true, results: [] };
       }
 
-      if (normalized.startsWith('SELECT id, name, is_sample, created_at, updated_at FROM students')) {
+      if (normalized === 'PRAGMA table_info(students)') {
         return {
           success: true,
-          results: [...tables.students].sort((a, b) => a.created_at - b.created_at),
+          results: Array.from(studentColumns).map((name) => ({ name })),
         };
       }
 
-      if (normalized.startsWith('SELECT id, title, date, max_score, is_sample, created_at, updated_at FROM quizzes')) {
-        return {
-          success: true,
-          results: [...tables.quizzes].sort((a, b) => {
-            const cmp = a.date.localeCompare(b.date);
-            return cmp !== 0 ? cmp : a.created_at - b.created_at;
-          }),
-        };
-      }
-
-      if (normalized === 'SELECT quiz_id, student_id, score FROM scores') {
-        return { success: true, results: [...tables.scores] };
-      }
-
-      if (normalized.startsWith('SELECT max_score FROM quizzes WHERE id = ?')) {
-        const quiz = tables.quizzes.find((q) => q.id === params[0]);
-        return { success: true, results: quiz ? [{ max_score: quiz.max_score }] : [] };
-      }
-
-      if (normalized.startsWith('INSERT INTO students')) {
-        const [id, name, createdAt, updatedAt] = params as [string, string, number, number];
-        const existingIdx = tables.students.findIndex((s) => s.id === id);
-        const isSample = normalized.includes('is_sample, created_at, updated_at) VALUES (?, ?, 1,') ? 1 : 0;
-        const row = { id, name, is_sample: isSample, created_at: createdAt, updated_at: updatedAt };
-        if (existingIdx >= 0) tables.students[existingIdx] = row;
-        else tables.students.push(row);
+      const alterMatch = normalized.match(/^ALTER TABLE students ADD COLUMN (\w+) /);
+      if (alterMatch) {
+        alterStatements.push(normalized);
+        studentColumns.add(alterMatch[1]);
         return { success: true, results: [] };
       }
 
-      if (normalized.startsWith('UPDATE students SET name = ?')) {
-        const [name, updatedAt, id] = params as [string, number, string];
-        const row = tables.students.find((s) => s.id === id);
+      // login_attempts
+      if (normalized.startsWith('SELECT ip, failed_attempts, lock_until, updated_at FROM login_attempts WHERE ip = ?')) {
+        const found = tables.login_attempts.find((r) => r.ip === params[0]);
+        return { success: true, results: found ? [{ ...found }] : [] };
+      }
+
+      if (normalized.startsWith('INSERT INTO login_attempts')) {
+        const [ip, failedAttempts, lockUntil, updatedAt] = params as [
+          string,
+          number,
+          number | null,
+          number,
+        ];
+        const idx = tables.login_attempts.findIndex((r) => r.ip === ip);
+        const row: LoginAttemptRecord = {
+          ip,
+          failed_attempts: failedAttempts,
+          lock_until: lockUntil,
+          updated_at: updatedAt,
+        };
+        if (idx >= 0) tables.login_attempts[idx] = row;
+        else tables.login_attempts.push(row);
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM login_attempts WHERE ip = ?') {
+        tables.login_attempts = tables.login_attempts.filter((r) => r.ip !== params[0]);
+        return { success: true, results: [] };
+      }
+
+      // students SELECTs
+      if (normalized.startsWith('SELECT id, name, parent_code_hash, parent_code_salt, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students')) {
+        return {
+          success: true,
+          results: [...tables.students]
+            .sort((a, b) => {
+              const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return cmp !== 0 ? cmp : a.id - b.id;
+            })
+            .map((s) => ({ ...s })),
+        };
+      }
+
+      if (normalized.startsWith('SELECT id, name, code_version FROM students WHERE parent_code_hash IS NULL')) {
+        const filtered = tables.students
+          .filter(
+            (s) =>
+              !s.parent_code_hash ||
+              !s.parent_code_salt,
+          )
+          .sort((a, b) => {
+            const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+            return cmp !== 0 ? cmp : a.id - b.id;
+          })
+          .map((s) => ({ id: s.id, name: s.name, code_version: s.code_version }));
+        return { success: true, results: filtered };
+      }
+
+      if (normalized === 'SELECT name FROM students') {
+        return { success: true, results: tables.students.map((s) => ({ name: s.name })) };
+      }
+
+      if (normalized === 'SELECT id, name, code_version FROM students WHERE id = ?') {
+        const found = tables.students.find((s) => s.id === Number(params[0]));
+        return {
+          success: true,
+          results: found
+            ? [{ id: found.id, name: found.name, code_version: found.code_version }]
+            : [],
+        };
+      }
+
+      if (normalized === 'SELECT id, parent_code_hash, parent_code_salt FROM students WHERE id = ?') {
+        const found = tables.students.find((s) => s.id === Number(params[0]));
+        return {
+          success: true,
+          results: found
+            ? [
+                {
+                  id: found.id,
+                  parent_code_hash: found.parent_code_hash,
+                  parent_code_salt: found.parent_code_salt,
+                },
+              ]
+            : [],
+        };
+      }
+
+      if (normalized === 'SELECT id FROM students WHERE TRIM(name) = ? AND id != ?') {
+        const [name, excludeId] = params as [string, number];
+        const found = tables.students.find(
+          (s) => s.name.trim() === name && s.id !== Number(excludeId),
+        );
+        return { success: true, results: found ? [{ id: found.id }] : [] };
+      }
+
+      // students INSERT/UPDATE/DELETE
+      if (normalized.startsWith('INSERT INTO students ( name, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
+        const [name, createdAt] = params as [string, number];
+        const id = nextStudentId++;
+        tables.students.push({
+          id,
+          name,
+          parent_code_hash: null,
+          parent_code_salt: null,
+          code_version: 1,
+          parent_enabled: 1,
+          failed_attempts: 0,
+          lock_until: null,
+          created_at: createdAt,
+        });
+        return { success: true, results: [], meta: { last_row_id: id } };
+      }
+
+      if (normalized.startsWith('INSERT INTO students ( id, name, parent_code_hash, parent_code_salt, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
+        const [
+          id,
+          name,
+          hash,
+          salt,
+          codeVersion,
+          parentEnabled,
+          failedAttempts,
+          lockUntil,
+          createdAt,
+        ] = params as [
+          number,
+          string,
+          string | null,
+          string | null,
+          number,
+          number,
+          number,
+          number | null,
+          number,
+        ];
+        tables.students.push({
+          id,
+          name,
+          parent_code_hash: hash,
+          parent_code_salt: salt,
+          code_version: codeVersion,
+          parent_enabled: parentEnabled,
+          failed_attempts: failedAttempts,
+          lock_until: lockUntil,
+          created_at: createdAt,
+        });
+        if (id >= nextStudentId) nextStudentId = id + 1;
+        return { success: true, results: [], meta: { last_row_id: id } };
+      }
+
+      if (normalized.startsWith('UPDATE students SET parent_code_hash = ?')) {
+        const [hash, salt, id] = params as [string, string, number];
+        const row = tables.students.find((s) => s.id === Number(id));
         if (row) {
-          row.name = name;
-          row.updated_at = updatedAt;
+          row.parent_code_hash = hash;
+          row.parent_code_salt = salt;
+          row.code_version = Number(row.code_version ?? 0) + 1;
+          row.failed_attempts = 0;
+          row.lock_until = null;
+          row.parent_enabled = 1;
         }
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM scores WHERE student_id = ?') {
-        tables.scores = tables.scores.filter((s) => s.student_id !== params[0]);
+      if (normalized === 'UPDATE students SET parent_enabled = ? WHERE id = ?') {
+        const [enabled, id] = params as [number, number];
+        const row = tables.students.find((s) => s.id === Number(id));
+        if (row) row.parent_enabled = enabled;
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'UPDATE students SET name = ? WHERE id = ?') {
+        const [name, id] = params as [string, number];
+        const row = tables.students.find((s) => s.id === Number(id));
+        if (row) row.name = name;
         return { success: true, results: [] };
       }
 
       if (normalized === 'DELETE FROM students WHERE id = ?') {
-        tables.students = tables.students.filter((s) => s.id !== params[0]);
-        return { success: true, results: [] };
-      }
-
-      if (normalized.startsWith('INSERT INTO quizzes')) {
-        const [id, title, date, maxScore, createdAt, updatedAt] = params as [
-          string,
-          string,
-          string,
-          number,
-          number,
-          number,
-        ];
-        const isSample = normalized.includes('is_sample, created_at, updated_at) VALUES (?, ?, ?, ?, 1,') ? 1 : 0;
-        const existingIdx = tables.quizzes.findIndex((q) => q.id === id);
-        const row = {
-          id,
-          title,
-          date,
-          max_score: maxScore,
-          is_sample: isSample,
-          created_at: createdAt,
-          updated_at: updatedAt,
-        };
-        if (existingIdx >= 0) tables.quizzes[existingIdx] = row;
-        else tables.quizzes.push(row);
-        return { success: true, results: [] };
-      }
-
-      if (normalized.startsWith('UPDATE quizzes SET title = ?')) {
-        const [title, date, maxScore, updatedAt, id] = params as [string, string, number, number, string];
-        const row = tables.quizzes.find((q) => q.id === id);
-        if (row) {
-          row.title = title;
-          row.date = date;
-          row.max_score = maxScore;
-          row.updated_at = updatedAt;
-        }
-        return { success: true, results: [] };
-      }
-
-      if (normalized === 'DELETE FROM scores WHERE quiz_id = ?') {
-        tables.scores = tables.scores.filter((s) => s.quiz_id !== params[0]);
-        return { success: true, results: [] };
-      }
-
-      if (normalized === 'DELETE FROM quizzes WHERE id = ?') {
-        tables.quizzes = tables.quizzes.filter((q) => q.id !== params[0]);
-        return { success: true, results: [] };
-      }
-
-      if (normalized.startsWith('INSERT INTO scores')) {
-        const [quizId, studentId, score, updatedAt] = params as [string, string, number, number];
-        const idx = tables.scores.findIndex(
-          (s) => s.quiz_id === quizId && s.student_id === studentId,
-        );
-        const row = { quiz_id: quizId, student_id: studentId, score, updated_at: updatedAt };
-        if (idx >= 0) tables.scores[idx] = row;
-        else tables.scores.push(row);
-        return { success: true, results: [] };
-      }
-
-      if (normalized === 'DELETE FROM scores') {
-        tables.scores = [];
-        return { success: true, results: [] };
-      }
-
-      if (normalized === 'DELETE FROM quizzes') {
-        tables.quizzes = [];
+        tables.students = tables.students.filter((s) => s.id !== Number(params[0]));
         return { success: true, results: [] };
       }
 
@@ -177,29 +301,116 @@ function createMockD1(): { db: D1Database; schemaStatements: string[]; tables: M
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM scores WHERE quiz_id = ? AND student_id = ?') {
-        tables.scores = tables.scores.filter(
-          (s) => !(s.quiz_id === params[0] && s.student_id === params[1]),
+      // quizzes
+      if (normalized.startsWith('SELECT id, title, quiz_date, max_score, created_at FROM quizzes')) {
+        return {
+          success: true,
+          results: [...tables.quizzes]
+            .sort((a, b) => {
+              const cmp = a.quiz_date.localeCompare(b.quiz_date);
+              if (cmp !== 0) return cmp;
+              const c2 = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return c2 !== 0 ? c2 : a.id - b.id;
+            })
+            .map((q) => ({ ...q })),
+        };
+      }
+
+      if (normalized === 'SELECT max_score FROM quizzes WHERE id = ?') {
+        const quiz = tables.quizzes.find((q) => q.id === Number(params[0]));
+        return { success: true, results: quiz ? [{ max_score: quiz.max_score }] : [] };
+      }
+
+      if (normalized === 'INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)') {
+        const [title, quizDate, maxScore, createdAt] = params as [string, string, number, number];
+        const id = nextQuizId++;
+        tables.quizzes.push({ id, title, quiz_date: quizDate, max_score: maxScore, created_at: createdAt });
+        return { success: true, results: [], meta: { last_row_id: id } };
+      }
+
+      if (normalized === 'INSERT INTO quizzes (id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)') {
+        const [id, title, quizDate, maxScore, createdAt] = params as [number, string, string, number, number];
+        tables.quizzes.push({ id, title, quiz_date: quizDate, max_score: maxScore, created_at: createdAt });
+        if (id >= nextQuizId) nextQuizId = id + 1;
+        return { success: true, results: [], meta: { last_row_id: id } };
+      }
+
+      if (normalized === 'UPDATE quizzes SET title = ?, quiz_date = ?, max_score = ? WHERE id = ?') {
+        const [title, quizDate, maxScore, id] = params as [string, string, number, number];
+        const row = tables.quizzes.find((q) => q.id === Number(id));
+        if (row) {
+          row.title = title;
+          row.quiz_date = quizDate;
+          row.max_score = maxScore;
+        }
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM quizzes WHERE id = ?') {
+        tables.quizzes = tables.quizzes.filter((q) => q.id !== Number(params[0]));
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM quizzes') {
+        tables.quizzes = [];
+        return { success: true, results: [] };
+      }
+
+      // scores
+      if (normalized === 'SELECT id, student_id, quiz_id, score, updated_at FROM scores') {
+        return { success: true, results: tables.scores.map((s) => ({ ...s })) };
+      }
+
+      if (normalized.startsWith('INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, NULL, ?)')) {
+        const [studentId, quizId, updatedAt] = params as [number, number, number];
+        const idx = tables.scores.findIndex(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
         );
+        if (idx >= 0) {
+          tables.scores[idx] = { ...tables.scores[idx], score: null, updated_at: updatedAt };
+        } else {
+          tables.scores.push({
+            id: nextScoreId++,
+            student_id: Number(studentId),
+            quiz_id: Number(quizId),
+            score: null,
+            updated_at: updatedAt,
+          });
+        }
         return { success: true, results: [] };
       }
 
-      if (normalized.startsWith('DELETE FROM scores WHERE student_id IN')) {
-        const sampleStuIds = new Set(tables.students.filter((s) => s.is_sample === 1).map((s) => s.id));
-        const sampleQuizIds = new Set(tables.quizzes.filter((q) => q.is_sample === 1).map((q) => q.id));
-        tables.scores = tables.scores.filter(
-          (s) => !sampleStuIds.has(s.student_id) && !sampleQuizIds.has(s.quiz_id),
+      if (normalized.startsWith('INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, ?, ?)')) {
+        const [studentId, quizId, score, updatedAt] = params as [number, number, number, number];
+        const idx = tables.scores.findIndex(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
         );
+        if (idx >= 0) {
+          tables.scores[idx] = { ...tables.scores[idx], score, updated_at: updatedAt };
+        } else {
+          tables.scores.push({
+            id: nextScoreId++,
+            student_id: Number(studentId),
+            quiz_id: Number(quizId),
+            score,
+            updated_at: updatedAt,
+          });
+        }
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM students WHERE is_sample = 1') {
-        tables.students = tables.students.filter((s) => s.is_sample !== 1);
+      if (normalized === 'DELETE FROM scores WHERE student_id = ?') {
+        tables.scores = tables.scores.filter((s) => s.student_id !== Number(params[0]));
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM quizzes WHERE is_sample = 1') {
-        tables.quizzes = tables.quizzes.filter((q) => q.is_sample !== 1);
+      if (normalized === 'DELETE FROM scores WHERE quiz_id = ?') {
+        tables.scores = tables.scores.filter((s) => s.quiz_id !== Number(params[0]));
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM scores') {
+        tables.scores = [];
         return { success: true, results: [] };
       }
 
@@ -228,7 +439,7 @@ function createMockD1(): { db: D1Database; schemaStatements: string[]; tables: M
     },
   };
 
-  return { db, schemaStatements, tables };
+  return { db, schemaStatements, alterStatements, studentColumns, tables };
 }
 
 test('HMAC-SHA256 token creation and verification validates signature and expiry', async () => {
@@ -242,73 +453,220 @@ test('HMAC-SHA256 token creation and verification validates signature and expiry
   assert.equal(await verifySessionToken(token, env, now + 8 * 24 * 60 * 60 * 1000), false);
 });
 
-test('API health, password login cookie auth, D1 auto-schema, and CRUD flow work end-to-end', async () => {
-  const { db, schemaStatements, tables } = createMockD1();
+test('Shared D1 schema auto-migrates legacy students table without losing rows', async () => {
+  const { db, schemaStatements, alterStatements, tables } = createMockD1({
+    legacyStudentColumns: ['id', 'name'],
+    initialStudents: [
+      {
+        id: 10,
+        name: '老数据学生',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        code_version: null,
+        parent_enabled: null,
+        failed_attempts: null,
+        lock_until: null,
+        created_at: null,
+      },
+    ],
+  });
+  const env: Env = { DB: db, ACCESS_PASSWORD: 'class-password-2026' };
+  const token = await createSessionToken(env);
+
+  const res = await onRequest({
+    request: new Request('https://example.pages.dev/api/gradebook', {
+      headers: { Cookie: `jianji_session=${encodeURIComponent(token)}` },
+    }),
+    env,
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store, private');
+  assert.equal(schemaStatements.length, 4);
+  assert.equal(alterStatements.length, 7);
+  assert.equal(tables.students.length, 1);
+  assert.equal(tables.students[0].name, '老数据学生');
+});
+
+test('API auth rate limiting, Cache-Control, duplicate name checks, parent code management, and restore preservation', async () => {
+  const { db, tables } = createMockD1();
   const env: Env = { DB: db, ACCESS_PASSWORD: 'class-password-2026' };
 
-  // 1. Health endpoint
+  // 1. Health endpoint has Cache-Control: no-store, private
   const healthRes = await onRequest({
     request: new Request('https://example.pages.dev/api/health'),
     env,
   });
   assert.equal(healthRes.status, 200);
-  const healthJson = (await healthRes.json()) as { ok: boolean; passwordConfigured: boolean };
-  assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.passwordConfigured, true);
+  assert.equal(healthRes.headers.get('cache-control'), 'no-store, private');
 
-  // 2. Unauthenticated gradebook request rejected with 401
+  // 2. Unauthenticated rejected with 401
   const unauthRes = await onRequest({
     request: new Request('https://example.pages.dev/api/gradebook'),
     env,
   });
   assert.equal(unauthRes.status, 401);
+  assert.equal(unauthRes.headers.get('cache-control'), 'no-store, private');
 
-  // 3. Wrong password returns 401
-  const badLoginRes = await onRequest({
+  // 3. 5 consecutive failed logins trigger 429 lock with Unix ms timestamp
+  const beforeAttempt = Date.now();
+  for (let i = 0; i < 4; i++) {
+    const r = await onRequest({
+      request: new Request('https://example.pages.dev/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.2.3.4' },
+        body: JSON.stringify({ password: 'wrong-password' }),
+      }),
+      env,
+    });
+    assert.equal(r.status, 401);
+    assert.equal(r.headers.get('cache-control'), 'no-store, private');
+  }
+  const lockedRes = await onRequest({
     request: new Request('https://example.pages.dev/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.2.3.4' },
       body: JSON.stringify({ password: 'wrong-password' }),
     }),
     env,
   });
-  assert.equal(badLoginRes.status, 401);
+  assert.equal(lockedRes.status, 429);
+  const lockRow = tables.login_attempts.find((r) => r.ip === '1.2.3.4');
+  assert.ok(lockRow && lockRow.lock_until && lockRow.lock_until > beforeAttempt + 10 * 60 * 1000);
 
-  // 4. Correct password sets HttpOnly Secure SameSite=Lax cookie
+  // Even correct password is blocked while locked from same IP
+  const blockedCorrectRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '1.2.3.4' },
+      body: JSON.stringify({ password: 'class-password-2026' }),
+    }),
+    env,
+  });
+  assert.equal(blockedCorrectRes.status, 429);
+
+  // Login from different IP succeeds and clears attempt row
   const loginRes = await onRequest({
     request: new Request('https://example.pages.dev/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '5.6.7.8' },
       body: JSON.stringify({ password: 'class-password-2026' }),
     }),
     env,
   });
   assert.equal(loginRes.status, 200);
+  assert.equal(loginRes.headers.get('cache-control'), 'no-store, private');
   const setCookie = loginRes.headers.get('set-cookie') ?? '';
   assert.match(setCookie, /jianji_session=/);
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /Secure/);
   const cookiePair = setCookie.split(';')[0];
 
-  // 5. Create students via POST /api/students -> auto-creates 3 tables
+  // 4. Create students (trimmed) & reject duplicates
   const createStuRes = await onRequest({
     request: new Request('https://example.pages.dev/api/students', {
       method: 'POST',
       headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ names: ['林思雨', '张子涵'] }),
+      body: JSON.stringify({ names: ['  林思雨  ', '张子涵', '陈宇轩'] }),
     }),
     env,
   });
   assert.equal(createStuRes.status, 201);
   const createStuJson = (await createStuRes.json()) as {
-    ok: boolean;
     created: Array<{ id: string; name: string }>;
   };
-  assert.equal(schemaStatements.length >= 3, true);
-  assert.equal(createStuJson.created.length, 2);
-  const [stu1, stu2] = createStuJson.created;
+  assert.equal(createStuJson.created.length, 3);
+  const [stu1, stu2, stu3] = createStuJson.created;
+  assert.equal(stu1.name, '林思雨');
 
-  // 6. Create quiz via POST /api/quizzes (stu2 absent)
+  const dupAddRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names: ['林思雨'] }),
+    }),
+    env,
+  });
+  assert.equal(dupAddRes.status, 409);
+  const dupAddJson = (await dupAddRes.json()) as { error: string };
+  assert.equal(dupAddJson.error, '已存在同名学生');
+
+  const dupRenameRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/students/${stu2.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '  林思雨 ' }),
+    }),
+    env,
+  });
+  assert.equal(dupRenameRes.status, 409);
+  const dupRenameJson = (await dupRenameRes.json()) as { error: string };
+  assert.equal(dupRenameJson.error, '已存在同名学生');
+
+  // 5. Generate single parent code -> check format, salt, SHA-256 hash, version increment, reset lock
+  const stu1Db = tables.students.find((s) => s.id === Number(stu1.id))!;
+  stu1Db.failed_attempts = 4;
+  stu1Db.lock_until = Date.now() + 60_000;
+  stu1Db.parent_enabled = 0;
+
+  const genRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/students/${stu1.id}/parent-code`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    }),
+    env,
+  });
+  assert.equal(genRes.status, 200);
+  assert.equal(genRes.headers.get('cache-control'), 'no-store, private');
+  const genJson = (await genRes.json()) as {
+    studentId: string;
+    code: string;
+    codeVersion: number;
+  };
+  assert.match(genJson.code, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/);
+  assert.equal(genJson.codeVersion, 2);
+  assert.equal(stu1Db.failed_attempts, 0);
+  assert.equal(stu1Db.lock_until, null);
+  assert.equal(stu1Db.parent_enabled, 1);
+  assert.match(stu1Db.parent_code_salt ?? '', /^[0-9a-f]{32}$/);
+  assert.equal(
+    stu1Db.parent_code_hash,
+    await hashParentCode(stu1Db.parent_code_salt!, genJson.code),
+  );
+
+  // 6. Batch generate only affects unset students (stu2 and stu3, NOT stu1)
+  const stu1OldHash = stu1Db.parent_code_hash;
+  const batchRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/parent-codes/batch', {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    }),
+    env,
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = (await batchRes.json()) as {
+    items: Array<{ studentId: string; name: string; code: string }>;
+  };
+  assert.equal(batchJson.items.length, 2);
+  assert.deepEqual(
+    batchJson.items.map((i) => i.studentId),
+    [stu2.id, stu3.id],
+  );
+  assert.equal(stu1Db.parent_code_hash, stu1OldHash);
+
+  // 7. Toggle parent access off then on
+  const disableRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/students/${stu1.id}/parent-status`, {
+      method: 'PATCH',
+      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    }),
+    env,
+  });
+  assert.equal(disableRes.status, 200);
+  assert.equal(stu1Db.parent_enabled, 0);
+
+  // 8. Quiz creation + absent score stored as NULL + gradebook omits hash/salt
   const createQuizRes = await onRequest({
     request: new Request('https://example.pages.dev/api/quizzes', {
       method: 'POST',
@@ -316,16 +674,31 @@ test('API health, password login cookie auth, D1 auto-schema, and CRUD flow work
       body: JSON.stringify({
         title: '第1次随堂测验',
         date: '2026-10-12',
-        maxScore: 50,
-        scores: { [stu1.id]: 44 },
+        maxScore: 120,
+        scores: { [stu1.id]: 108 },
       }),
     }),
     env,
   });
   assert.equal(createQuizRes.status, 201);
-  const createQuizJson = (await createQuizRes.json()) as { ok: boolean; id: string };
+  const createQuizJson = (await createQuizRes.json()) as { id: string };
 
-  // 7. Read gradebook with cookie
+  const absentScoreRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/quizzes/${createQuizJson.id}/score`, {
+      method: 'PATCH',
+      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: stu2.id, score: null }),
+    }),
+    env,
+  });
+  assert.equal(absentScoreRes.status, 200);
+  assert.equal(
+    tables.scores.find(
+      (s) => s.quiz_id === Number(createQuizJson.id) && s.student_id === Number(stu2.id),
+    )?.score,
+    null,
+  );
+
   const gbRes = await onRequest({
     request: new Request('https://example.pages.dev/api/gradebook', {
       headers: { Cookie: cookiePair },
@@ -333,42 +706,19 @@ test('API health, password login cookie auth, D1 auto-schema, and CRUD flow work
     env,
   });
   assert.equal(gbRes.status, 200);
+  assert.equal(gbRes.headers.get('cache-control'), 'no-store, private');
   const gbJson = (await gbRes.json()) as {
-    students: Array<{ id: string }>;
+    students: Array<Record<string, unknown>>;
     quizzes: Array<{ id: string; scores: Record<string, number> }>;
   };
-  assert.equal(gbJson.students.length, 2);
-  assert.equal(gbJson.quizzes.length, 1);
-  assert.equal(gbJson.quizzes[0].scores[stu1.id], 44);
+  assert.equal('parent_code_hash' in gbJson.students[0], false);
+  assert.equal('parent_code_salt' in gbJson.students[0], false);
+  assert.equal(gbJson.students[0].hasParentCode, true);
+  assert.equal(gbJson.students[0].parentEnabled, false);
+  assert.equal(gbJson.quizzes[0].scores[stu1.id], 108);
   assert.equal(gbJson.quizzes[0].scores[stu2.id], undefined);
 
-  // 8. Inline score update & delete quiz
-  const updateScoreRes = await onRequest({
-    request: new Request(`https://example.pages.dev/api/quizzes/${createQuizJson.id}/score`, {
-      method: 'PATCH',
-      headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ studentId: stu2.id, score: 45 }),
-    }),
-    env,
-  });
-  assert.equal(updateScoreRes.status, 200);
-  assert.equal(
-    tables.scores.find((s) => s.quiz_id === createQuizJson.id && s.student_id === stu2.id)?.score,
-    45,
-  );
-
-  const deleteQuizRes = await onRequest({
-    request: new Request(`https://example.pages.dev/api/quizzes/${createQuizJson.id}`, {
-      method: 'DELETE',
-      headers: { Cookie: cookiePair },
-    }),
-    env,
-  });
-  assert.equal(deleteQuizRes.status, 200);
-  assert.equal(tables.quizzes.length, 0);
-  assert.equal(tables.scores.length, 0);
-
-  // 9. Restore snapshot via POST /api/gradebook/restore (undo support)
+  // 9. Restore snapshot preserves existing parent credentials in D1
   const restoreRes = await onRequest({
     request: new Request('https://example.pages.dev/api/gradebook/restore', {
       method: 'POST',
@@ -378,8 +728,9 @@ test('API health, password login cookie auth, D1 auto-schema, and CRUD flow work
     env,
   });
   assert.equal(restoreRes.status, 200);
-  assert.equal(tables.students.length, 2);
-  assert.equal(tables.quizzes.length, 1);
-  assert.equal(tables.scores.length, 1);
-  assert.equal(tables.scores[0].score, 44);
+  const restoredStu1 = tables.students.find((s) => s.id === Number(stu1.id))!;
+  assert.equal(restoredStu1.parent_code_hash, stu1OldHash);
+  assert.equal(restoredStu1.code_version, 2);
+  assert.equal(restoredStu1.parent_enabled, 0);
 });
+

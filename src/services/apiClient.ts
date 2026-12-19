@@ -187,3 +187,40 @@ export async function restoreGradebookApi(snapshot: {
     body: JSON.stringify(snapshot),
   });
 }
+
+export async function generateParentCodeApi(studentId: string): Promise<{
+  studentId: string;
+  name: string;
+  code: string;
+  codeVersion: number;
+  hasParentCode: boolean;
+  parentEnabled: boolean;
+}> {
+  return apiRequest(`/api/students/${encodeURIComponent(studentId)}/parent-code`, {
+    method: 'POST',
+  });
+}
+
+export async function batchGenerateParentCodesApi(): Promise<{
+  items: Array<{
+    studentId: string;
+    name: string;
+    code: string;
+    codeVersion: number;
+  }>;
+}> {
+  return apiRequest('/api/students/parent-codes/batch', {
+    method: 'POST',
+  });
+}
+
+export async function toggleParentAccessApi(
+  studentId: string,
+  enabled: boolean,
+): Promise<{ studentId: string; parentEnabled: boolean }> {
+  return apiRequest(`/api/students/${encodeURIComponent(studentId)}/parent-status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  });
+}
+

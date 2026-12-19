@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, LogOut } from 'lucide-react';
-import type { Quiz, Student } from './types/gradebook';
+import type { GeneratedParentCodeItem, Quiz, Student } from './types/gradebook';
 import {
   CLASS_SCOPE_ID,
   QUIZ_MAX_SCORE_LIMIT,
@@ -9,6 +9,12 @@ import {
   sortQuizzesChronologically,
   STUDENT_NAME_MAX_LENGTH,
 } from './utils/gradebookLogic';
+import {
+  generateParentCode,
+  generateParentCodeSalt,
+  getParentAccessStatus,
+  hashParentCode,
+} from './utils/parentCode';
 import {
   applyThemeToDocument,
   loadThemePreferences,
@@ -19,6 +25,7 @@ import {
 } from './utils/theme';
 import {
   ApiError,
+  batchGenerateParentCodesApi,
   checkBackendHealth,
   createQuizApi,
   createStudentsApi,
@@ -26,10 +33,12 @@ import {
   deleteStudentApi,
   fetchGradebook,
   fetchSessionStatus,
+  generateParentCodeApi,
   loginWithPassword,
   logoutSession,
   renameStudentApi,
   restoreGradebookApi,
+  toggleParentAccessApi,
   updateQuizApi,
   updateQuizCellScoreApi,
 } from './services/apiClient';
@@ -235,9 +244,21 @@ function GradebookApp() {
         await restoreGradebookApi(target);
         await refreshCloudGradebook();
       } else {
-        setStudents(target.students);
+        const currentCredsById = new Map(students.map((s) => [s.id, s]));
+        const restoredStudents = target.students.map((s) => {
+          const current = currentCredsById.get(s.id);
+          if (!current) return s;
+          return {
+            ...s,
+            hasParentCode: current.hasParentCode,
+            parentEnabled: current.parentEnabled,
+            codeVersion: current.codeVersion,
+            isParentLocked: current.isParentLocked,
+          };
+        });
+        setStudents(restoredStudents);
         setQuizzes(target.quizzes);
-        savePreviewGradebook(target.students, target.quizzes);
+        savePreviewGradebook(restoredStudents, target.quizzes);
       }
       setUndoSnapshot(null);
       showToast('undone');
@@ -270,12 +291,28 @@ function GradebookApp() {
       await runCloudMutation(() => createStudentsApi(names));
       return;
     }
+    const existingSet = new Set(students.map((s) => s.name.trim()));
+    const seen = new Set<string>();
+    const uniqueNewNames: string[] = [];
+    for (const raw of names) {
+      const trimmed = raw.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
+      if (!trimmed || existingSet.has(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      uniqueNewNames.push(trimmed);
+    }
+    if (uniqueNewNames.length === 0) {
+      throw new Error('已存在同名学生');
+    }
     const now = Date.now();
-    const added: Student[] = names.map((name, idx) => ({
+    const added: Student[] = uniqueNewNames.map((name, idx) => ({
       id: `local_stu_${now}_${idx}`,
       ownerId: 'local',
-      name: name.slice(0, STUDENT_NAME_MAX_LENGTH),
+      name,
       isSample: false,
+      hasParentCode: false,
+      parentEnabled: true,
+      codeVersion: 1,
+      isParentLocked: false,
       createdAtMs: now + idx,
       updatedAtMs: now + idx,
     }));
@@ -283,11 +320,15 @@ function GradebookApp() {
   }
 
   async function handleRenameStudent(studentId: string, newName: string) {
+    const trimmed = newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
+    if (!trimmed) return;
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => renameStudentApi(studentId, newName));
+      await runCloudMutation(() => renameStudentApi(studentId, trimmed));
       return;
     }
-    const trimmed = newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
+    if (students.some((s) => s.id !== studentId && s.name.trim() === trimmed)) {
+      throw new Error('已存在同名学生');
+    }
     const nextStudents = students.map((s) =>
       s.id === studentId ? { ...s, name: trimmed, updatedAtMs: Date.now() } : s,
     );
@@ -307,6 +348,131 @@ function GradebookApp() {
       return { ...q, scores: nextScores };
     });
     commitLocalState(nextStudents, nextQuizzes);
+  }
+
+  async function handleGenerateParentCode(
+    studentId: string,
+  ): Promise<GeneratedParentCodeItem | null> {
+    if (storageMode === 'cloudflare') {
+      setApiErrorBanner(null);
+      try {
+        const res = await generateParentCodeApi(studentId);
+        await refreshCloudGradebook();
+        return {
+          studentId: res.studentId,
+          name: res.name,
+          code: res.code,
+          codeVersion: res.codeVersion,
+        };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return null;
+        }
+        throw err;
+      }
+    }
+
+    const target = students.find((s) => s.id === studentId);
+    if (!target) throw new Error('学生不存在');
+    const code = generateParentCode();
+    const salt = generateParentCodeSalt();
+    // Compute hash with the exact same algorithm as the Cloudflare Worker (never store plaintext)
+    await hashParentCode(salt, code);
+    const nextVersion = (target.codeVersion ?? 0) + 1;
+    const nextStudents = students.map((s) =>
+      s.id === studentId
+        ? {
+            ...s,
+            hasParentCode: true,
+            parentEnabled: true,
+            codeVersion: nextVersion,
+            isParentLocked: false,
+            updatedAtMs: Date.now(),
+          }
+        : s,
+    );
+    setStudents(nextStudents);
+    savePreviewGradebook(nextStudents, quizzes);
+    return {
+      studentId: target.id,
+      name: target.name,
+      code,
+      codeVersion: nextVersion,
+    };
+  }
+
+  async function handleBatchGenerateParentCodes(): Promise<GeneratedParentCodeItem[]> {
+    if (storageMode === 'cloudflare') {
+      setApiErrorBanner(null);
+      try {
+        const res = await batchGenerateParentCodesApi();
+        await refreshCloudGradebook();
+        return res.items;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return [];
+        }
+        throw err;
+      }
+    }
+
+    const targets = students.filter((s) => getParentAccessStatus(s) === 'unset');
+    if (targets.length === 0) return [];
+
+    const generatedById = new Map<string, GeneratedParentCodeItem>();
+    for (const target of targets) {
+      const code = generateParentCode();
+      const salt = generateParentCodeSalt();
+      await hashParentCode(salt, code);
+      generatedById.set(target.id, {
+        studentId: target.id,
+        name: target.name,
+        code,
+        codeVersion: (target.codeVersion ?? 0) + 1,
+      });
+    }
+
+    const now = Date.now();
+    const nextStudents = students.map((s) => {
+      const item = generatedById.get(s.id);
+      if (!item) return s;
+      return {
+        ...s,
+        hasParentCode: true,
+        parentEnabled: true,
+        codeVersion: item.codeVersion,
+        isParentLocked: false,
+        updatedAtMs: now,
+      };
+    });
+    setStudents(nextStudents);
+    savePreviewGradebook(nextStudents, quizzes);
+    return targets.map((t) => generatedById.get(t.id)!);
+  }
+
+  async function handleToggleParentAccess(studentId: string, enabled: boolean) {
+    if (storageMode === 'cloudflare') {
+      setApiErrorBanner(null);
+      try {
+        await toggleParentAccessApi(studentId, enabled);
+        await refreshCloudGradebook();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const nextStudents = students.map((s) =>
+      s.id === studentId ? { ...s, parentEnabled: enabled, updatedAtMs: Date.now() } : s,
+    );
+    setStudents(nextStudents);
+    savePreviewGradebook(nextStudents, quizzes);
   }
 
   async function handleSaveQuiz(input: {
@@ -566,6 +732,9 @@ function GradebookApp() {
         onAddStudents={handleAddStudents}
         onRenameStudent={handleRenameStudent}
         onDeleteStudent={handleDeleteStudent}
+        onGenerateParentCode={handleGenerateParentCode}
+        onBatchGenerateParentCodes={handleBatchGenerateParentCodes}
+        onToggleParentAccess={handleToggleParentAccess}
       />
 
       <QuizEntryModal

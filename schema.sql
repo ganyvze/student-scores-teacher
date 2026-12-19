@@ -1,30 +1,40 @@
--- 简记成绩 Cloudflare D1 数据库结构参考
--- 后端接口在每次请求时会自动执行 CREATE TABLE IF NOT EXISTS，无需手动初始化。
+-- 简记成绩（教师端）与家长端共享 Cloudflare D1 数据库结构
+-- 后端接口在初始化时会自动执行 CREATE TABLE IF NOT EXISTS，
+-- 并通过 PRAGMA table_info(students) 自动 ALTER TABLE 补充缺失字段。
+-- 约定：所有 lock_until、created_at、updated_at 统一使用 Unix 毫秒时间戳（Date.now()）。
 
 CREATE TABLE IF NOT EXISTS students (
-  id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
-  is_sample INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  parent_code_hash TEXT,
+  parent_code_salt TEXT,
+  code_version INTEGER DEFAULT 1,
+  parent_enabled INTEGER DEFAULT 1,
+  failed_attempts INTEGER DEFAULT 0,
+  lock_until INTEGER,
+  created_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS quizzes (
-  id TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,
-  date TEXT NOT NULL,
-  max_score REAL NOT NULL,
-  is_sample INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  quiz_date TEXT NOT NULL,
+  max_score REAL NOT NULL DEFAULT 100,
+  created_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS scores (
-  quiz_id TEXT NOT NULL,
-  student_id TEXT NOT NULL,
-  score REAL NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (quiz_id, student_id),
-  FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE,
-  FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL,
+  quiz_id INTEGER NOT NULL,
+  score REAL,
+  updated_at INTEGER,
+  UNIQUE(student_id, quiz_id)
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  failed_attempts INTEGER DEFAULT 0,
+  lock_until INTEGER,
+  updated_at INTEGER
 );

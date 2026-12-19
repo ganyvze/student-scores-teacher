@@ -3,9 +3,22 @@ export interface Student {
   ownerId: string;
   name: string;
   isSample: boolean;
+  hasParentCode?: boolean;
+  parentEnabled?: boolean;
+  codeVersion?: number;
+  isParentLocked?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
+
+export interface GeneratedParentCodeItem {
+  studentId: string;
+  name: string;
+  code: string;
+  codeVersion: number;
+}
+
+export type ParentAccessStatus = 'unset' | 'enabled' | 'disabled';
 
 export interface Quiz {
   id: string;
