@@ -130,3 +130,106 @@ export interface ClassChartPoint {
   percentBoxPlot: BoxPlotStats | null;
 }
 
+export type AiThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
+
+export interface AddStudentAction {
+  type: 'add_student';
+  name: string;
+}
+
+export interface RenameStudentAction {
+  type: 'rename_student';
+  studentId: string;
+  oldName: string;
+  newName: string;
+}
+
+export interface CreateQuizAction {
+  type: 'create_quiz';
+  tempQuizKey: string;
+  title: string;
+  quizDate: string;
+  maxScore: number;
+}
+
+export interface UpdateQuizAction {
+  type: 'update_quiz';
+  quizId: string;
+  title: string;
+  quizDate: string;
+  maxScore: number;
+}
+
+export interface UpsertScoreAction {
+  type: 'upsert_score';
+  studentId?: string | null;
+  tempStudentName?: string | null;
+  quizId?: string | null;
+  tempQuizKey?: string | null;
+  studentName: string;
+  quizTitle: string;
+  oldScore: number | null;
+  newScore: number | null;
+}
+
+export interface DeleteScoreAction {
+  type: 'delete_score';
+  studentId: string;
+  quizId: string;
+  studentName: string;
+  quizTitle: string;
+  oldScore: number | null;
+}
+
+export type AiAction =
+  | AddStudentAction
+  | RenameStudentAction
+  | CreateQuizAction
+  | UpdateQuizAction
+  | UpsertScoreAction
+  | DeleteScoreAction;
+
+export interface AiProposalResponse {
+  ok: boolean;
+  summary: string;
+  actions: AiAction[];
+  model?: string;
+}
+
+export interface AiApplyResponse {
+  ok: boolean;
+  appliedCount: number;
+  createdStudents: number;
+  renamedStudents: number;
+  createdQuizzes: number;
+  updatedQuizzes: number;
+  upsertedScores: number;
+  deletedScores: number;
+}
+
+export interface AiImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  base64Data: string;
+  dataUrl: string;
+  originalSize: number;
+  compressedSize: number;
+  width: number;
+  height: number;
+}
+
+export type AiProposalStatus = 'pending' | 'applied' | 'withdrawn';
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  images?: Array<{ id: string; name: string; dataUrl: string }>;
+  thinkingLevel?: AiThinkingLevel;
+  actions?: AiAction[];
+  proposalStatus?: AiProposalStatus;
+  appliedResult?: AiApplyResponse;
+  error?: string;
+  createdAtMs: number;
+}

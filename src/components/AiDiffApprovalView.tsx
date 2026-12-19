@@ -1,0 +1,469 @@
+import { useMemo, useState, type KeyboardEvent } from 'react';
+import { ArrowLeft, Check, Loader2 } from 'lucide-react';
+import type { AiAction, AiProposalStatus, Quiz, Student } from '../types/gradebook';
+import { parseScoreInput } from '../utils/gradebookLogic';
+import {
+  buildAiDiffMatrix,
+  calculateDiffColumnAverage,
+  calculateDiffRowAverage,
+  formatDiffScore,
+  updateCellScoreInActions,
+  type DiffQuizColumn,
+  type DiffStudentRow,
+} from '../utils/aiDiff';
+
+interface AiDiffApprovalViewProps {
+  students: Student[];
+  quizzes: Quiz[];
+  actions: AiAction[];
+  status: AiProposalStatus;
+  applying: boolean;
+  errorMessage: string | null;
+  onChangeActions: (nextActions: AiAction[]) => void;
+  onBack: () => void;
+  onWithdraw: () => void;
+  onApprove: () => void;
+}
+
+interface EditingDiffCell {
+  rowKey: string;
+  colKey: string;
+  draft: string;
+  error: string | null;
+}
+
+export function AiDiffApprovalView({
+  students,
+  quizzes,
+  actions,
+  status,
+  applying,
+  errorMessage,
+  onChangeActions,
+  onBack,
+  onWithdraw,
+  onApprove,
+}: AiDiffApprovalViewProps) {
+  const [editingCell, setEditingCell] = useState<EditingDiffCell | null>(null);
+  const readOnly = status !== 'pending' || applying;
+
+  const matrix = useMemo(
+    () => buildAiDiffMatrix(students, quizzes, actions),
+    [students, quizzes, actions],
+  );
+
+  function startEditCell(row: DiffStudentRow, col: DiffQuizColumn) {
+    if (readOnly) return;
+    const cell = matrix.cells[row.rowKey]?.[col.colKey];
+    const current = cell?.newScore;
+    setEditingCell({
+      rowKey: row.rowKey,
+      colKey: col.colKey,
+      draft: typeof current === 'number' && Number.isFinite(current) ? String(current) : '',
+      error: null,
+    });
+  }
+
+  function commitEditCell(row: DiffStudentRow, col: DiffQuizColumn) {
+    if (!editingCell) return;
+    const parsed = parseScoreInput(editingCell.draft, col.maxScore);
+    if (!parsed.valid) {
+      setEditingCell((prev) =>
+        prev ? { ...prev, error: parsed.error ?? '无效分数' } : null,
+      );
+      return;
+    }
+
+    const nextActions = updateCellScoreInActions(
+      actions,
+      students,
+      quizzes,
+      row,
+      col,
+      parsed.value,
+    );
+    setEditingCell(null);
+    onChangeActions(nextActions);
+  }
+
+  function handleKeyDown(
+    row: DiffStudentRow,
+    col: DiffQuizColumn,
+    e: KeyboardEvent<HTMLInputElement>,
+  ) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitEditCell(row, col);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setEditingCell(null);
+    }
+  }
+
+  const newQuizCount = matrix.columns.filter((c) => c.isNew).length;
+  const updatedQuizCount = matrix.columns.filter((c) => c.isUpdated).length;
+  const newStudentCount = matrix.rows.filter((r) => r.isNew).length;
+  const renamedStudentCount = matrix.rows.filter((r) => r.isRenamed).length;
+
+  return (
+    <div className="space-y-4 min-w-0">
+      {/* Top Action Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            返回对话
+          </button>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)] truncate">
+              变更审批详情（共 {actions.length} 条）
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] truncate">
+              {[
+                matrix.changedCellCount > 0 ? `成绩变动 ${matrix.changedCellCount} 处` : null,
+                newStudentCount > 0 ? `新增学生 ${newStudentCount} 人` : null,
+                renamedStudentCount > 0 ? `改名 ${renamedStudentCount} 人` : null,
+                newQuizCount > 0 ? `新建小测 ${newQuizCount} 次` : null,
+                updatedQuizCount > 0 ? `更新小测 ${updatedQuizCount} 次` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || '点击任意单元格可手动微调新分数'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {status === 'pending' ? (
+            <>
+              <button
+                type="button"
+                disabled={applying}
+                onClick={onWithdraw}
+                className="h-9 px-4 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] disabled:opacity-50 border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap"
+              >
+                撤回
+              </button>
+              <button
+                type="button"
+                disabled={applying || actions.length === 0}
+                onClick={onApprove}
+                className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+              >
+                {applying ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                同意并写入
+              </button>
+            </>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1 h-8 px-3 rounded-lg text-xs font-medium"
+              style={
+                status === 'applied'
+                  ? {
+                      backgroundColor: 'var(--delta-up-bg)',
+                      color: 'var(--delta-up-text)',
+                    }
+                  : {
+                      backgroundColor: 'var(--bg-subtle)',
+                      color: 'var(--text-muted)',
+                    }
+              }
+            >
+              {status === 'applied' ? '已写入成绩表' : '已撤回'}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {errorMessage && (
+        <div
+          role="alert"
+          className="rounded-xl px-4 py-2.5 text-xs border"
+          style={{
+            backgroundColor: 'var(--danger-bg)',
+            borderColor: 'var(--danger-border)',
+            color: 'var(--danger-text)',
+          }}
+        >
+          {errorMessage}
+        </div>
+      )}
+
+      {/* Diff Matrix Table — matching main gradebook table structure */}
+      <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden min-w-0">
+        <div
+          className="overflow-auto max-h-[calc(100vh-220px)] min-h-[220px] table-scrollbar w-full"
+          tabIndex={0}
+          aria-label="变更审批对比表格"
+        >
+          <table className="w-max min-w-full border-separate border-spacing-0 text-sm">
+            <thead>
+              <tr className="bg-[var(--bg-hover)]">
+                <th className="sticky top-0 left-0 z-30 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-4 py-3 border-b border-r border-[var(--border-default)] min-w-[136px] whitespace-nowrap">
+                  学生姓名
+                </th>
+                {matrix.columns.map((col) => {
+                  const classAvg = calculateDiffColumnAverage(col.colKey, matrix.rows, matrix.cells);
+                  return (
+                    <th
+                      key={col.colKey}
+                      className="sticky top-0 z-20 bg-[var(--bg-hover)] text-right font-medium px-3.5 py-3 border-b border-r border-[var(--border-subtle)] min-w-[156px] align-top"
+                      style={
+                        col.isNew || col.isUpdated
+                          ? {
+                              background:
+                                'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-hover)',
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className="space-y-0.5 text-left">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                            {col.oldTitle && col.oldTitle !== col.title ? (
+                              <>
+                                <span className="line-through text-[var(--text-faint)] font-normal mr-1">
+                                  {col.oldTitle}
+                                </span>
+                                <span style={{ color: 'var(--delta-up-text)' }}>{col.title}</span>
+                              </>
+                            ) : (
+                              col.title
+                            )}
+                          </span>
+                          {col.isNew && (
+                            <span
+                              className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
+                              style={{
+                                backgroundColor: 'var(--delta-up-bg)',
+                                color: 'var(--delta-up-text)',
+                              }}
+                            >
+                              新增
+                            </span>
+                          )}
+                          {col.isUpdated && !col.isNew && (
+                            <span
+                              className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-text)',
+                              }}
+                            >
+                              更新
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-normal text-[var(--text-muted)] font-mono-num whitespace-nowrap">
+                          {col.oldDate && col.oldDate !== col.date ? (
+                            <>
+                              <span className="line-through text-[var(--text-faint)] mr-1">
+                                {col.oldDate}
+                              </span>
+                              <span style={{ color: 'var(--delta-up-text)' }}>{col.date}</span>
+                            </>
+                          ) : (
+                            col.date
+                          )}
+                          {' · 满分 '}
+                          {col.oldMaxScore !== null && col.oldMaxScore !== col.maxScore ? (
+                            <>
+                              <span className="line-through text-[var(--text-faint)] mr-1">
+                                {col.oldMaxScore}
+                              </span>
+                              <span style={{ color: 'var(--delta-up-text)' }}>{col.maxScore}</span>
+                            </>
+                          ) : (
+                            col.maxScore
+                          )}
+                        </div>
+                        <div className="text-[11px] font-normal font-mono-num text-[var(--text-faint)] whitespace-nowrap">
+                          均分 {classAvg !== null ? classAvg : '—'}
+                        </div>
+                      </div>
+                    </th>
+                  );
+                })}
+                <th className="sticky top-0 right-0 z-30 text-right font-medium text-xs text-[var(--text-secondary)] px-4 py-3 min-w-[104px] bg-[var(--bg-hover)] border-b border-l border-[var(--border-default)] whitespace-nowrap">
+                  历史平均分
+                </th>
+              </tr>
+            </thead>
+
+            <tbody>
+              {matrix.rows.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={matrix.columns.length + 2}
+                    className="px-4 py-10 text-center text-sm text-[var(--text-muted)]"
+                  >
+                    暂无学生数据。
+                  </td>
+                </tr>
+              ) : (
+                matrix.rows.map((row) => {
+                  const rowAvg = calculateDiffRowAverage(row.rowKey, matrix.columns, matrix.cells);
+                  return (
+                    <tr
+                      key={row.rowKey}
+                      className="group hover:bg-[var(--bg-hover)] transition-colors"
+                    >
+                      <td
+                        className="sticky left-0 z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-b border-r border-[var(--border-default)] transition-colors whitespace-nowrap"
+                        style={
+                          row.isNew
+                            ? {
+                                background:
+                                  'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-card)',
+                              }
+                            : undefined
+                        }
+                      >
+                        <div className="inline-flex items-center gap-1.5 text-sm font-medium">
+                          {row.isRenamed && row.oldName ? (
+                            <>
+                              <span className="line-through text-[var(--text-faint)] font-normal">
+                                {row.oldName}
+                              </span>
+                              <span style={{ color: 'var(--delta-up-text)' }}>
+                                {row.displayName}
+                              </span>
+                            </>
+                          ) : (
+                            <span
+                              style={
+                                row.isNew
+                                  ? { color: 'var(--delta-up-text)' }
+                                  : { color: 'var(--text-primary)' }
+                              }
+                            >
+                              {row.displayName}
+                            </span>
+                          )}
+                          {row.isNew && (
+                            <span
+                              className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                              style={{
+                                backgroundColor: 'var(--bg-card)',
+                                color: 'var(--delta-up-text)',
+                              }}
+                            >
+                              新
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      {matrix.columns.map((col) => {
+                        const cell = matrix.cells[row.rowKey]?.[col.colKey];
+                        const isEditing =
+                          editingCell?.rowKey === row.rowKey &&
+                          editingCell?.colKey === col.colKey;
+
+                        return (
+                          <td
+                            key={col.colKey}
+                            className="px-2 py-1.5 text-right border-b border-r border-[var(--border-subtle)] font-mono-num"
+                            style={
+                              cell?.hasDiff
+                                ? { backgroundColor: 'var(--delta-up-bg)' }
+                                : undefined
+                            }
+                          >
+                            {isEditing ? (
+                              <div className="flex flex-col items-end">
+                                <input
+                                  type="text"
+                                  inputMode="decimal"
+                                  autoFocus
+                                  value={editingCell.draft}
+                                  placeholder="留空缺考"
+                                  onFocus={(e) => e.target.select()}
+                                  onChange={(e) =>
+                                    setEditingCell((prev) =>
+                                      prev ? { ...prev, draft: e.target.value, error: null } : null,
+                                    )
+                                  }
+                                  onBlur={() => commitEditCell(row, col)}
+                                  onKeyDown={(e) => handleKeyDown(row, col, e)}
+                                  aria-label={`修改 ${row.displayName} ${col.title} 新分数`}
+                                  className="w-24 h-7 px-2 text-right text-sm font-mono-num bg-[var(--bg-input)] text-[var(--text-primary)] border rounded-md focus:outline-none"
+                                  style={{
+                                    borderColor: editingCell.error
+                                      ? 'var(--danger-solid)'
+                                      : 'var(--accent)',
+                                  }}
+                                />
+                                {editingCell.error && (
+                                  <span
+                                    className="text-[11px] mt-0.5"
+                                    style={{ color: 'var(--danger-text)' }}
+                                  >
+                                    {editingCell.error}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={readOnly}
+                                onClick={() => startEditCell(row, col)}
+                                className={`w-full h-8 px-2 rounded-md inline-flex items-center justify-end gap-2 text-sm transition-colors ${
+                                  readOnly
+                                    ? 'cursor-default'
+                                    : 'hover:bg-[var(--bg-subtle)] cursor-pointer'
+                                }`}
+                                title={readOnly ? undefined : '点击修改新分数（留空为缺考）'}
+                              >
+                                {cell?.hasDiff ? (
+                                  <>
+                                    <span className="line-through text-[var(--text-faint)] text-xs">
+                                      {formatDiffScore(cell.oldScore)}
+                                    </span>
+                                    <span
+                                      className="font-semibold"
+                                      style={{ color: 'var(--delta-up-text)' }}
+                                    >
+                                      {formatDiffScore(cell.newScore)}
+                                    </span>
+                                  </>
+                                ) : cell?.newScore !== null && cell?.newScore !== undefined ? (
+                                  <span className="text-[var(--text-primary)]">
+                                    {cell.newScore}
+                                  </span>
+                                ) : (
+                                  <span className="text-[var(--text-faint)] text-xs">缺考</span>
+                                )}
+                              </button>
+                            )}
+                          </td>
+                        );
+                      })}
+
+                      <td className="sticky right-0 z-10 px-4 py-2.5 text-right border-b border-l border-[var(--border-default)] font-mono-num text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] whitespace-nowrap transition-colors">
+                        {rowAvg !== null ? rowAvg : '—'}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {!readOnly && (
+        <p className="text-xs text-[var(--text-muted)]">
+          提示：绿色单元格表示即将写入的变更（左侧删除线为原值，右侧绿色为新值）。点击任意分数格可直接微调，留空表示缺考，完成后点击「同意并写入」。
+        </p>
+      )}
+    </div>
+  );
+}

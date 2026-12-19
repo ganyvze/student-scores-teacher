@@ -248,6 +248,18 @@ function createMockD1(options?: {
         return { success: true, results: tables.students.map((s) => ({ name: s.name })) };
       }
 
+      if (normalized === 'SELECT id, name FROM students' || normalized.startsWith('SELECT id, name FROM students ORDER BY')) {
+        return {
+          success: true,
+          results: [...tables.students]
+            .sort((a, b) => {
+              const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return cmp !== 0 ? cmp : a.id - b.id;
+            })
+            .map((s) => ({ id: s.id, name: s.name })),
+        };
+      }
+
       if (normalized === 'SELECT id, name, code_version FROM students WHERE id = ?') {
         const found = tables.students.find((s) => s.id === Number(params[0]));
         return {
@@ -283,7 +295,7 @@ function createMockD1(options?: {
       }
 
       // students INSERT/UPDATE/DELETE
-      if (normalized.startsWith('INSERT INTO students ( name, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
+      if (normalized.startsWith('INSERT INTO students ( name, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES') || normalized.startsWith('INSERT INTO students (name, parent_enabled, code_version, failed_attempts, created_at) VALUES')) {
         const [name, createdAt] = params as [string, number];
         const id = nextStudentId++;
         tables.students.push({
@@ -397,7 +409,10 @@ function createMockD1(options?: {
       }
 
       // quizzes
-      if (normalized.startsWith('SELECT id, title, quiz_date, max_score, created_at FROM quizzes')) {
+      if (
+        normalized.startsWith('SELECT id, title, quiz_date, max_score, created_at FROM quizzes') ||
+        normalized.startsWith('SELECT id, title, quiz_date, max_score FROM quizzes')
+      ) {
         return {
           success: true,
           results: [...tables.quizzes]
@@ -452,7 +467,10 @@ function createMockD1(options?: {
       }
 
       // scores
-      if (normalized === 'SELECT id, student_id, quiz_id, score, updated_at FROM scores') {
+      if (
+        normalized === 'SELECT id, student_id, quiz_id, score, updated_at FROM scores' ||
+        normalized === 'SELECT student_id, quiz_id, score FROM scores'
+      ) {
         return { success: true, results: tables.scores.map((s) => ({ ...s })) };
       }
 
@@ -501,6 +519,14 @@ function createMockD1(options?: {
 
       if (normalized === 'DELETE FROM scores WHERE quiz_id = ?') {
         tables.scores = tables.scores.filter((s) => s.quiz_id !== Number(params[0]));
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM scores WHERE student_id = ? AND quiz_id = ?') {
+        const [studentId, quizId] = params as [number, number];
+        tables.scores = tables.scores.filter(
+          (s) => !(s.student_id === Number(studentId) && s.quiz_id === Number(quizId)),
+        );
         return { success: true, results: [] };
       }
 
@@ -1001,4 +1027,306 @@ test('QR token AES-GCM encryption, parent URL settings, non-mutating view, lazy 
   assert.equal(stu1.parent_code_hash, await hashParentCode(stu1.parent_code_salt!, resetJson.code));
 });
 
+test('AI mode enforces teacher role, omits sampling params in Gemini call, stays read-only on propose, and applies batch atomically', async () => {
+  const { db, tables } = createMockD1({
+    initialStudents: [
+      {
+        id: 1,
+        name: '林思雨',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1000,
+      },
+      {
+        id: 2,
+        name: '张子涵',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1001,
+      },
+    ],
+  });
+  tables.quizzes.push({
+    id: 10,
+    title: '第1次测验',
+    quiz_date: '2026-10-01',
+    max_score: 100,
+    created_at: 2000,
+  });
+  tables.scores.push(
+    { id: 1, student_id: 1, quiz_id: 10, score: 85, updated_at: 2000 },
+    { id: 2, student_id: 2, quiz_id: 10, score: 92, updated_at: 2000 },
+  );
 
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    GEMINI_API_KEY: 'test-gemini-key',
+    GEMINI_MODEL: 'gemini-3.5-flash-preview',
+  };
+  const teacherToken = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
+
+  // 1. Legacy token without role: 'teacher' is rejected with 401
+  const payloadObj = { iat: Date.now(), exp: Date.now() + 60_000, nonce: 'abc' };
+  const payloadB64 = btoa(JSON.stringify(payloadObj))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  const keyMat = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`jianji-gradebook-hmac-v1:${env.ACCESS_PASSWORD}`),
+  );
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    keyMat,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(payloadB64));
+  const sigB64 = btoa(String.fromCharCode(...new Uint8Array(sigBuf)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  const noRoleToken = `${payloadB64}.${sigB64}`;
+  assert.equal(await verifySessionToken(noRoleToken, env), false);
+
+  const noRoleRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+      method: 'POST',
+      headers: {
+        Cookie: `jianji_session=${encodeURIComponent(noRoleToken)}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ prompt: '修改林思雨成绩为95' }),
+    }),
+    env,
+  });
+  assert.equal(noRoleRes.status, 401);
+
+  // 2. Missing GEMINI_API_KEY or GEMINI_MODEL returns 503 (never fabricates fake AI output)
+  const missingKeyRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: '修改林思雨成绩' }),
+    }),
+    env: { ...env, GEMINI_API_KEY: '' },
+  });
+  assert.equal(missingKeyRes.status, 503);
+
+  const missingModelRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: '修改林思雨成绩' }),
+    }),
+    env: { ...env, GEMINI_MODEL: '' },
+  });
+  assert.equal(missingModelRes.status, 503);
+
+  // 3. Intercept Gemini REST API call to assert exact URL, header, thinkingConfig, and NO sampling params
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  let capturedApiKey = '';
+  let capturedBodyJson = '';
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedUrl = String(input);
+    capturedApiKey = new Headers(init?.headers).get('x-goog-api-key') ?? '';
+    capturedBodyJson = String(init?.body ?? '{}');
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    summary: '拟将**林思雨**成绩从 85 改为 96，并新增学生陈明及第2次测验。',
+                    actions: [
+                      { type: 'add_student', name: '  陈明  ' },
+                      {
+                        type: 'create_quiz',
+                        tempQuizKey: 'q_new',
+                        title: '第2次测验',
+                        quizDate: '2026-10-15',
+                        maxScore: 120,
+                      },
+                      {
+                        type: 'upsert_score',
+                        studentId: '1',
+                        quizId: '10',
+                        studentName: '林思雨',
+                        quizTitle: '第1次测验',
+                        oldScore: 999, // intentionally wrong; server must overwrite with authoritative 85
+                        newScore: 96,
+                      },
+                      {
+                        type: 'upsert_score',
+                        tempStudentName: '陈明',
+                        tempQuizKey: 'q_new',
+                        studentName: '陈明',
+                        quizTitle: '第2次测验',
+                        newScore: 115,
+                      },
+                      {
+                        type: 'delete_score',
+                        studentId: '2',
+                        quizId: '10',
+                        studentName: '张子涵',
+                        quizTitle: '第1次测验',
+                      },
+                      {
+                        type: 'drop_table_sql', // unknown action must be stripped
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  let proposedActions: unknown[] = [];
+  try {
+    const proposeRes = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '帮我更新成绩并录入新测验',
+          thinkingLevel: 'XHIGH',
+          images: [],
+        }),
+      }),
+      env,
+    });
+    assert.equal(proposeRes.status, 200);
+    assert.equal(proposeRes.headers.get('cache-control'), 'no-store, private');
+    const proposeJson = (await proposeRes.json()) as {
+      ok: boolean;
+      summary: string;
+      actions: Array<Record<string, unknown>>;
+    };
+    assert.equal(proposeJson.ok, true);
+    assert.equal(proposeJson.actions.length, 5);
+    assert.equal(proposeJson.actions[0].name, '陈明');
+    assert.equal(proposeJson.actions[2].oldScore, 85); // authoritative from D1
+    assert.equal(proposeJson.actions[4].oldScore, 92); // authoritative from D1
+    proposedActions = proposeJson.actions;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(
+    capturedUrl,
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-preview:generateContent',
+  );
+  assert.equal(capturedApiKey, 'test-gemini-key');
+  const parsedCapturedBody = JSON.parse(capturedBodyJson) as Record<string, unknown>;
+  const genConfig = (parsedCapturedBody.generationConfig ?? {}) as Record<string, unknown>;
+  assert.equal(genConfig.responseMimeType, 'application/json');
+  assert.ok(genConfig.responseSchema);
+  assert.deepEqual(genConfig.thinkingConfig, { thinkingLevel: 'XHIGH' });
+  // Ensure forbidden sampling params are strictly absent
+  assert.equal('temperature' in genConfig, false);
+  assert.equal('topP' in genConfig, false);
+  assert.equal('topK' in genConfig, false);
+  assert.equal('frequencyPenalty' in genConfig, false);
+  assert.equal('presencePenalty' in genConfig, false);
+
+  // Confirm propose-edits performed ZERO writes to D1
+  assert.equal(tables.students.length, 2);
+  assert.equal(tables.quizzes.length, 1);
+  assert.equal(tables.scores.find((s) => s.student_id === 1 && s.quiz_id === 10)?.score, 85);
+
+  // 4. Reject invalid actions BEFORE any write occurs
+  const badBoundRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [
+          { type: 'add_student', name: '不会创建的学生' },
+          {
+            type: 'upsert_score',
+            studentId: '1',
+            quizId: '10',
+            studentName: '林思雨',
+            quizTitle: '第1次测验',
+            oldScore: 85,
+            newScore: 150, // exceeds max_score 100
+          },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(badBoundRes.status, 400);
+  assert.equal(tables.students.some((s) => s.name === '不会创建的学生'), false);
+
+  const dupNameRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [{ type: 'add_student', name: '  林思雨  ' }],
+      }),
+    }),
+    env,
+  });
+  assert.equal(dupNameRes.status, 409);
+
+  // 5. Apply valid proposed actions atomically and verify temp ID linkage
+  const applyRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: proposedActions }),
+    }),
+    env,
+  });
+  assert.equal(applyRes.status, 200);
+  const applyJson = (await applyRes.json()) as {
+    ok: boolean;
+    appliedCount: number;
+    createdStudents: number;
+    createdQuizzes: number;
+    upsertedScores: number;
+    deletedScores: number;
+  };
+  assert.equal(applyJson.ok, true);
+  assert.equal(applyJson.appliedCount, 5);
+  assert.equal(applyJson.createdStudents, 1);
+  assert.equal(applyJson.createdQuizzes, 1);
+  assert.equal(applyJson.upsertedScores, 2);
+  assert.equal(applyJson.deletedScores, 1);
+
+  const chen = tables.students.find((s) => s.name === '陈明')!;
+  const newQuiz = tables.quizzes.find((q) => q.title === '第2次测验')!;
+  assert.ok(chen && newQuiz);
+  assert.equal(tables.scores.find((s) => s.student_id === 1 && s.quiz_id === 10)?.score, 96);
+  assert.equal(
+    tables.scores.find((s) => s.student_id === chen.id && s.quiz_id === newQuiz.id)?.score,
+    115,
+  );
+  assert.equal(tables.scores.find((s) => s.student_id === 2 && s.quiz_id === 10), undefined);
+});

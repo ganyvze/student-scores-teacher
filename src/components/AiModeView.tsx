@@ -1,0 +1,663 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
+import {
+  ArrowLeft,
+  ArrowUp,
+  Camera,
+  ImagePlus,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AiAction,
+  AiApplyResponse,
+  AiChatMessage,
+  AiImageAttachment,
+  AiThinkingLevel,
+  Quiz,
+  Student,
+} from '../types/gradebook';
+import { AI_MAX_IMAGES, compressImageFile } from '../utils/imageCompress';
+import {
+  deleteTurnFromMessages,
+  groupMessagesIntoTurns,
+  loadAiChatHistory,
+  saveAiChatHistory,
+} from '../utils/aiChatStorage';
+import { SafeMarkdown } from './SafeMarkdown';
+import { ThinkingSlider } from './ThinkingSlider';
+import { AiActionCard } from './AiActionCard';
+import { AiDiffApprovalView } from './AiDiffApprovalView';
+import { ApiError, proposeAiEditsApi } from '../services/apiClient';
+
+interface AiModeViewProps {
+  students: Student[];
+  quizzes: Quiz[];
+  storageMode: 'cloudflare' | 'local';
+  onApplyActions: (actions: AiAction[]) => Promise<AiApplyResponse | null>;
+  onAuthExpired: () => void;
+  onExit: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function AiModeView({
+  students,
+  quizzes,
+  storageMode,
+  onApplyActions,
+  onAuthExpired,
+  onExit,
+}: AiModeViewProps) {
+  const [messages, setMessages] = useState<AiChatMessage[]>(() => loadAiChatHistory());
+  const [prompt, setPrompt] = useState('');
+  const [images, setImages] = useState<AiImageAttachment[]>([]);
+  const [thinkingLevel, setThinkingLevel] = useState<AiThinkingLevel>('LOW');
+  const [compressing, setCompressing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const [reviewMessageId, setReviewMessageId] = useState<string | null>(null);
+  const [applyingMessageId, setApplyingMessageId] = useState<string | null>(null);
+  const [applyError, setApplyError] = useState<{ messageId: string; text: string } | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
+
+  const activeReviewMessage = reviewMessageId
+    ? messages.find((m) => m.id === reviewMessageId) ?? null
+    : null;
+
+  useEffect(() => {
+    saveAiChatHistory(messages);
+  }, [messages]);
+
+  useEffect(() => {
+    bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, submitting]);
+
+  function handleDeleteTurn(messageIds: string[]) {
+    setMessages((prev) => deleteTurnFromMessages(prev, messageIds));
+    if (reviewMessageId && messageIds.includes(reviewMessageId)) {
+      setReviewMessageId(null);
+      setApplyError(null);
+    } else if (applyError && messageIds.includes(applyError.messageId)) {
+      setApplyError(null);
+    }
+  }
+
+  const addImageFiles = useCallback(
+    async (fileList: File[]) => {
+      if (fileList.length === 0) return;
+      setComposerError(null);
+
+      const remainingSlots = AI_MAX_IMAGES - images.length;
+      if (remainingSlots <= 0) {
+        setComposerError(`单条消息最多上传 ${AI_MAX_IMAGES} 张图片`);
+        return;
+      }
+
+      const selected = fileList.slice(0, remainingSlots);
+      if (fileList.length > remainingSlots) {
+        setComposerError(`单条消息最多上传 ${AI_MAX_IMAGES} 张图片，已保留前 ${remainingSlots} 张`);
+      }
+
+      setCompressing(true);
+      try {
+        const compressed: AiImageAttachment[] = [];
+        for (const file of selected) {
+          const item = await compressImageFile(file);
+          compressed.push(item);
+        }
+        setImages((prev) => [...prev, ...compressed].slice(0, AI_MAX_IMAGES));
+      } catch (err) {
+        setComposerError(err instanceof Error ? err.message : '图片处理失败，请重试');
+      } finally {
+        setCompressing(false);
+      }
+    },
+    [images.length],
+  );
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void addImageFiles(imageFiles);
+    }
+  }
+
+  function handleDragEnter(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      setDragActive(true);
+    }
+  }
+
+  function handleDragOver(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  function handleDragLeave(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragActive(false);
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+      f.type.startsWith('image/'),
+    );
+    if (files.length === 0) {
+      setComposerError('请拖入图片文件（JPG、PNG、WebP）');
+      return;
+    }
+    void addImageFiles(files);
+  }
+
+  function handleRemoveImage(id: string) {
+    setImages((prev) => prev.filter((img) => img.id !== id));
+  }
+
+  async function handleSend() {
+    const trimmed = prompt.trim();
+    if (submitting || compressing) return;
+    if (!trimmed && images.length === 0) {
+      setComposerError('请输入修改指令或上传图片');
+      return;
+    }
+
+    setComposerError(null);
+    const attached = images;
+    const userMsg: AiChatMessage = {
+      id: `user_${Date.now()}`,
+      role: 'user',
+      text: trimmed || '请识别图片中的成绩信息并生成修改提案。',
+      images: attached.map((img) => ({
+        id: img.id,
+        name: img.name,
+        dataUrl: img.dataUrl,
+      })),
+      thinkingLevel,
+      createdAtMs: Date.now(),
+    };
+
+    setMessages((prev) => [...prev, userMsg]);
+    setPrompt('');
+    setImages([]);
+
+    if (storageMode !== 'cloudflare') {
+      const errorMsg: AiChatMessage = {
+        id: `assistant_err_${Date.now()}`,
+        role: 'assistant',
+        text: '',
+        error:
+          '当前为本地预览模式，未连接 Cloudflare Pages 后端。部署并配置 D1、GEMINI_API_KEY 与 GEMINI_MODEL 后即可使用 AI 模式。',
+        createdAtMs: Date.now(),
+      };
+      setMessages((prev) => [...prev, errorMsg]);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await proposeAiEditsApi({
+        prompt: trimmed,
+        images: attached.map((img) => ({
+          mimeType: img.mimeType,
+          base64Data: img.base64Data,
+        })),
+        thinkingLevel,
+      });
+
+      const assistantMsg: AiChatMessage = {
+        id: `assistant_${Date.now()}`,
+        role: 'assistant',
+        text: res.summary,
+        actions: res.actions,
+        proposalStatus: res.actions.length > 0 ? 'pending' : undefined,
+        thinkingLevel,
+        createdAtMs: Date.now(),
+      };
+      setMessages((prev) => [...prev, assistantMsg]);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      const errorMsg: AiChatMessage = {
+        id: `assistant_err_${Date.now()}`,
+        role: 'assistant',
+        text: '',
+        error: err instanceof Error ? err.message : '请求失败，请稍后重试',
+        createdAtMs: Date.now(),
+      };
+      setMessages((prev) => [...prev, errorMsg]);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void handleSend();
+    }
+  }
+
+  function handleWithdrawProposal(messageId: string) {
+    setApplyError(null);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId ? { ...m, proposalStatus: 'withdrawn' } : m,
+      ),
+    );
+    if (reviewMessageId === messageId) {
+      setReviewMessageId(null);
+    }
+  }
+
+  function handleUpdateProposalActions(messageId: string, nextActions: AiAction[]) {
+    setApplyError(null);
+    setMessages((prev) =>
+      prev.map((m) => (m.id === messageId ? { ...m, actions: nextActions } : m)),
+    );
+  }
+
+  async function handleApproveProposal(messageId: string) {
+    const target = messages.find((m) => m.id === messageId);
+    if (!target || !target.actions || target.actions.length === 0) return;
+
+    setApplyingMessageId(messageId);
+    setApplyError(null);
+    try {
+      const result = await onApplyActions(target.actions);
+      if (!result) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? { ...m, proposalStatus: 'applied', appliedResult: result }
+            : m,
+        ),
+      );
+      if (reviewMessageId === messageId) {
+        setReviewMessageId(null);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setApplyError({
+        messageId,
+        text: err instanceof Error ? err.message : '写入失败，请重试',
+      });
+    } finally {
+      setApplyingMessageId(null);
+    }
+  }
+
+  // Diff approval sub-view when user clicks the action summary bar
+  if (activeReviewMessage && activeReviewMessage.actions) {
+    return (
+      <AiDiffApprovalView
+        students={students}
+        quizzes={quizzes}
+        actions={activeReviewMessage.actions}
+        status={activeReviewMessage.proposalStatus ?? 'pending'}
+        applying={applyingMessageId === activeReviewMessage.id}
+        errorMessage={
+          applyError?.messageId === activeReviewMessage.id ? applyError.text : null
+        }
+        onChangeActions={(nextActions) =>
+          handleUpdateProposalActions(activeReviewMessage.id, nextActions)
+        }
+        onBack={() => {
+          setApplyError(null);
+          setReviewMessageId(null);
+        }}
+        onWithdraw={() => handleWithdrawProposal(activeReviewMessage.id)}
+        onApprove={() => void handleApproveProposal(activeReviewMessage.id)}
+      />
+    );
+  }
+
+  return (
+    <div
+      className="relative flex flex-col min-w-0 max-w-3xl mx-auto w-full h-[calc(100vh-116px)] sm:h-[calc(100vh-120px)]"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drag overlay */}
+      {dragActive && (
+        <div
+          className="absolute inset-0 z-30 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2 pointer-events-none"
+          style={{
+            borderColor: 'var(--accent)',
+            backgroundColor: 'var(--accent-soft)',
+          }}
+        >
+          <Upload className="w-7 h-7" style={{ color: 'var(--accent-text)' }} />
+          <span className="text-sm font-medium" style={{ color: 'var(--accent-text)' }}>
+            松开即可添加图片
+          </span>
+        </div>
+      )}
+
+      {/* Compact header bar inside AI Mode */}
+      <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={onExit}
+            className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-card)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            返回总表
+          </button>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-text)' }} />
+            <h1 className="text-sm font-semibold text-[var(--text-primary)] truncate">
+              AI 模式
+            </h1>
+          </div>
+        </div>
+
+        {messages.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setMessages([]);
+              setApplyError(null);
+              setComposerError(null);
+            }}
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            清空对话
+          </button>
+        )}
+      </div>
+
+      {/* Scrollable conversation stream */}
+      <div className="flex-1 overflow-y-auto table-scrollbar py-5 space-y-6 px-0.5">
+        {groupMessagesIntoTurns(messages).map((turn) => (
+          <div key={turn.id} className="space-y-3">
+            {turn.user && (
+              <div className="flex justify-end">
+                <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-tr-sm px-4 py-2.5 bg-[var(--bg-subtle)] border border-[var(--border-default)] text-sm text-[var(--text-primary)] space-y-2">
+                  {turn.user.images && turn.user.images.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {turn.user.images.map((img) =>
+                        img.dataUrl ? (
+                          <img
+                            key={img.id}
+                            src={img.dataUrl}
+                            alt={img.name}
+                            className="w-24 h-24 object-cover rounded-lg border border-[var(--border-default)]"
+                          />
+                        ) : (
+                          <span
+                            key={img.id}
+                            className="inline-flex items-center px-2 py-1 text-[11px] rounded-md bg-[var(--bg-card)] border border-[var(--border-default)] text-[var(--text-muted)]"
+                          >
+                            {img.name}
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  )}
+                  <p className="whitespace-pre-wrap break-words leading-relaxed">{turn.user.text}</p>
+                </div>
+              </div>
+            )}
+
+            {turn.assistant && (
+              <div className="flex justify-start">
+                <div className="w-full max-w-[95%] sm:max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3 bg-[var(--bg-card)] border border-[var(--border-default)]">
+                  {turn.assistant.error ? (
+                    <div
+                      role="alert"
+                      className="text-xs leading-relaxed"
+                      style={{ color: 'var(--danger-text)' }}
+                    >
+                      {turn.assistant.error}
+                    </div>
+                  ) : (
+                    <>
+                      <SafeMarkdown content={turn.assistant.text} />
+                      {turn.assistant.actions && turn.assistant.actions.length > 0 && (
+                        <AiActionCard
+                          actionCount={turn.assistant.actions.length}
+                          status={turn.assistant.proposalStatus ?? 'pending'}
+                          applying={applyingMessageId === turn.assistant.id}
+                          onViewDetails={() => {
+                            setApplyError(null);
+                            setReviewMessageId(turn.assistant!.id);
+                          }}
+                          onWithdraw={() => handleWithdrawProposal(turn.assistant!.id)}
+                          onApprove={() => void handleApproveProposal(turn.assistant!.id)}
+                        />
+                      )}
+                      {applyError?.messageId === turn.assistant.id &&
+                        turn.assistant.proposalStatus === 'pending' && (
+                          <div
+                            role="alert"
+                            className="mt-2 text-xs"
+                            style={{ color: 'var(--danger-text)' }}
+                          >
+                            {applyError.text}
+                          </div>
+                        )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Per-turn delete button */}
+            <div className="flex justify-start pt-0.5">
+              <button
+                type="button"
+                onClick={() => handleDeleteTurn(turn.messageIds)}
+                aria-label="删除本轮对话"
+                title="删除本轮对话"
+                className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[var(--text-faint)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {submitting && (
+          <div className="flex justify-start">
+            <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm bg-[var(--bg-card)] border border-[var(--border-default)] text-xs text-[var(--text-muted)]">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              正在分析并生成变更提案...
+            </div>
+          </div>
+        )}
+        <div ref={bottomAnchorRef} />
+      </div>
+
+      {/* Composer */}
+      <div className="pt-2 shrink-0 space-y-2">
+        {composerError && (
+          <div
+            role="alert"
+            className="rounded-lg px-3 py-2 text-xs border"
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-text)',
+            }}
+          >
+            {composerError}
+          </div>
+        )}
+
+        <div className="bg-[var(--bg-card)] border border-[var(--border-default)] focus-within:border-[var(--accent)] rounded-2xl p-3 transition-colors shadow-sm">
+          {/* Compressed image thumbnails */}
+          {(images.length > 0 || compressing) && (
+            <div className="flex flex-wrap items-center gap-2.5 pb-2.5 mb-2 border-b border-[var(--border-subtle)]">
+              {images.map((img) => (
+                <div
+                  key={img.id}
+                  className="relative group rounded-lg overflow-hidden border border-[var(--border-default)] bg-[var(--bg-subtle)]"
+                >
+                  <img
+                    src={img.dataUrl}
+                    alt={img.name}
+                    className="w-16 h-16 object-cover block"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveImage(img.id)}
+                    aria-label={`移除图片 ${img.name}`}
+                    className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/65 hover:bg-black/85 text-white flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                  <div className="px-1 py-0.5 text-[10px] text-[var(--text-muted)] text-center truncate max-w-16 font-mono-num">
+                    {formatBytes(img.compressedSize)}
+                  </div>
+                </div>
+              ))}
+              {compressing && (
+                <div className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)] px-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  正在压缩图片...
+                </div>
+              )}
+            </div>
+          )}
+
+          <textarea
+            ref={textareaRef}
+            rows={2}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={handleTextareaKeyDown}
+            onPaste={handlePaste}
+            disabled={submitting}
+            aria-label="AI 修改指令输入框"
+            className="w-full resize-none bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none leading-relaxed max-h-40"
+          />
+
+          <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  void addImageFiles(files);
+                }}
+              />
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = '';
+                  void addImageFiles(files);
+                }}
+              />
+
+              <button
+                type="button"
+                disabled={submitting || compressing || images.length >= AI_MAX_IMAGES}
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="上传图片"
+                title="上传图片（支持拖拽或粘贴）"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 border border-transparent hover:border-[var(--border-default)] transition-colors"
+              >
+                <ImagePlus className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                disabled={submitting || compressing || images.length >= AI_MAX_IMAGES}
+                onClick={() => cameraInputRef.current?.click()}
+                aria-label="拍照上传"
+                title="拍照上传"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 border border-transparent hover:border-[var(--border-default)] transition-colors"
+              >
+                <Camera className="w-4 h-4" />
+              </button>
+
+              <ThinkingSlider
+                value={thinkingLevel}
+                onChange={setThinkingLevel}
+                disabled={submitting}
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={
+                submitting || compressing || (!prompt.trim() && images.length === 0)
+              }
+              onClick={() => void handleSend()}
+              aria-label="发送指令"
+              className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors shrink-0"
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ArrowUp className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, LogOut } from 'lucide-react';
+import { Check, LogOut, Sparkles } from 'lucide-react';
 import type {
+  AiAction,
+  AiApplyResponse,
   BatchQrCodesResult,
   GeneratedParentCodeItem,
   Quiz,
@@ -36,6 +38,7 @@ import {
 } from './utils/theme';
 import {
   ApiError,
+  applyAiEditsApi,
   batchGenerateParentCodesApi,
   checkBackendHealth,
   createQuizApi,
@@ -68,6 +71,7 @@ import { QuizEntryModal } from './components/QuizEntryModal';
 import { ThemePopover } from './components/ThemePopover';
 import { QrCodeModal } from './components/QrCodeModal';
 import { BatchQrPrintView } from './components/BatchQrPrintView';
+import { AiModeView } from './components/AiModeView';
 
 function getPreviewParentAppUrl(): string {
   const raw =
@@ -78,7 +82,7 @@ function getPreviewParentAppUrl(): string {
   return normalized && isValidParentAppUrl(normalized) ? normalized : '';
 }
 
-type ActiveTab = 'gradebook' | 'analytics';
+type ActiveTab = 'gradebook' | 'analytics' | 'ai';
 type StorageMode = 'detecting' | 'cloudflare' | 'local';
 
 function GradebookApp() {
@@ -739,6 +743,19 @@ function GradebookApp() {
     commitLocalState(students, nextQuizzes);
   }
 
+  async function handleApplyAiActions(actions: AiAction[]): Promise<AiApplyResponse | null> {
+    if (storageMode !== 'cloudflare') {
+      throw new Error('当前为本地预览模式，无法写入数据库');
+    }
+    setApiErrorBanner(null);
+    const prevSnapshot = cloneSnapshot(students, quizzes);
+    const result = await applyAiEditsApi(actions);
+    await refreshCloudGradebook();
+    setUndoSnapshot(prevSnapshot);
+    showToast('saved');
+    return result;
+  }
+
   if (storageMode === 'detecting') {
     return (
       <div className="min-h-screen bg-[var(--bg-page)] flex items-center justify-center p-6">
@@ -795,8 +812,26 @@ function GradebookApp() {
             </button>
           </nav>
 
-          {/* Zone 3: Theme Switcher + Auth Action / Mode Label */}
+          {/* Zone 3: AI Mode + Theme Switcher + Auth Action / Mode Label */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setActiveTab((prev) => (prev === 'ai' ? 'gradebook' : 'ai'))
+              }
+              aria-pressed={activeTab === 'ai'}
+              className={`inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'ai'
+                  ? 'text-[var(--accent-fg)] bg-[var(--accent)] border-[var(--accent)] hover:bg-[var(--accent-hover)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border-[var(--border-default)]'
+              }`}
+            >
+              <Sparkles
+                className="w-3.5 h-3.5"
+                style={activeTab === 'ai' ? undefined : { color: 'var(--accent-text)' }}
+              />
+              AI 模式
+            </button>
             <ThemePopover
               preferences={themePrefs}
               resolvedMode={resolvedTheme}
@@ -889,13 +924,22 @@ function GradebookApp() {
               setActiveTab('analytics');
             }}
           />
-        ) : (
+        ) : activeTab === 'analytics' ? (
           <AnalyticsView
             students={students}
             quizzes={sortedQuizzes}
             selectedStudentId={selectedStudentId}
             onSelectStudent={(id) => setSelectedStudentId(id)}
             onGoToGradebook={() => setActiveTab('gradebook')}
+          />
+        ) : (
+          <AiModeView
+            students={students}
+            quizzes={sortedQuizzes}
+            storageMode={storageMode === 'cloudflare' ? 'cloudflare' : 'local'}
+            onApplyActions={handleApplyAiActions}
+            onAuthExpired={() => setAuthenticated(false)}
+            onExit={() => setActiveTab('gradebook')}
           />
         )}
       </main>

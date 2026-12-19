@@ -26,6 +26,8 @@ export interface Env {
   SESSION_SECRET?: string;
   COOKIE_SECRET?: string;
   PARENT_APP_URL?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
 }
 
 export interface PagesContext {
@@ -35,6 +37,7 @@ export interface PagesContext {
 }
 
 interface SessionPayload {
+  role: 'teacher';
   iat: number;
   exp: number;
   nonce: string;
@@ -337,6 +340,7 @@ export async function createSessionToken(env: Env, nowMs = Date.now()): Promise<
   const nonceBytes = new Uint8Array(16);
   crypto.getRandomValues(nonceBytes);
   const payload: SessionPayload = {
+    role: 'teacher',
     iat: nowMs,
     exp: nowMs + SESSION_TTL_MS,
     nonce: toBase64Url(nonceBytes),
@@ -383,6 +387,7 @@ export async function verifySessionToken(
   try {
     const parsed = JSON.parse(textDecoder.decode(payloadBytes)) as Partial<SessionPayload>;
     if (
+      parsed.role !== 'teacher' ||
       typeof parsed.exp !== 'number' ||
       typeof parsed.iat !== 'number' ||
       parsed.exp <= nowMs
@@ -1513,5 +1518,864 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
+  // POST /api/ai/propose-edits (STRICTLY READ-ONLY — never writes to D1)
+  if (path === '/api/ai/propose-edits' && method === 'POST') {
+    const apiKey = env.GEMINI_API_KEY?.trim() ?? '';
+    const model = env.GEMINI_MODEL?.trim() ?? '';
+    if (!apiKey) {
+      return jsonResponse(
+        { error: '尚未配置 GEMINI_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
+        503,
+      );
+    }
+    if (!model) {
+      return jsonResponse(
+        { error: '尚未配置 GEMINI_MODEL 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
+        503,
+      );
+    }
+
+    const body = await readJsonBody<{
+      prompt?: unknown;
+      images?: unknown;
+      thinkingLevel?: unknown;
+    }>(request);
+    if (!body) {
+      return jsonResponse({ error: '请求体无效' }, 400);
+    }
+
+    const prompt =
+      typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
+    const thinkingLevel = parseThinkingLevel(body.thinkingLevel);
+
+    const parsedImages = sanitizeAiImages(body.images);
+    if ('error' in parsedImages) {
+      return jsonResponse({ error: parsedImages.error }, 400);
+    }
+
+    if (!prompt && parsedImages.images.length === 0) {
+      return jsonResponse({ error: '请输入修改指令或上传图片' }, 400);
+    }
+
+    const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
+      db
+        .prepare('SELECT id, name FROM students ORDER BY COALESCE(created_at, 0) ASC, id ASC')
+        .all<{ id: number; name: string }>(),
+      db
+        .prepare(
+          'SELECT id, title, quiz_date, max_score FROM quizzes ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC',
+        )
+        .all<{ id: number; title: string; quiz_date: string; max_score: number }>(),
+      db
+        .prepare('SELECT student_id, quiz_id, score FROM scores')
+        .all<{ student_id: number; quiz_id: number; score: number | null }>(),
+    ]);
+
+    const studentsList = (studentsRes.results ?? []).map((r) => ({
+      id: Number(r.id),
+      name: r.name,
+    }));
+    const quizzesList = (quizzesRes.results ?? []).map((r) => ({
+      id: Number(r.id),
+      title: r.title,
+      quizDate: r.quiz_date,
+      maxScore: Number(r.max_score),
+    }));
+    const scoresList = (scoresRes.results ?? [])
+      .filter((r) => r.score !== null && r.score !== undefined && Number.isFinite(Number(r.score)))
+      .map((r) => ({
+        studentId: Number(r.student_id),
+        quizId: Number(r.quiz_id),
+        score: Number(r.score),
+      }));
+
+    const studentById = new Map<string, string>();
+    const studentIdByName = new Map<string, string>();
+    for (const s of studentsList) {
+      studentById.set(String(s.id), s.name);
+      studentIdByName.set(s.name.trim(), String(s.id));
+    }
+
+    const quizById = new Map<string, { title: string; quizDate: string; maxScore: number }>();
+    for (const q of quizzesList) {
+      quizById.set(String(q.id), {
+        title: q.title,
+        quizDate: q.quizDate,
+        maxScore: q.maxScore,
+      });
+    }
+
+    const scoreLookup = new Map<string, number>();
+    for (const sc of scoresList) {
+      scoreLookup.set(`${sc.studentId}:${sc.quizId}`, sc.score);
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const systemInstructionText = [
+      '你是「简记成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
+      '严禁返回任何 SQL 语句或解释性代码。',
+      '你只能使用以下 6 种受控 action.type：',
+      '1. add_student: 填写 name（去除首尾空格，若已存在于 students 则不要重复添加）。',
+      '2. rename_student: 填写 studentId、oldName、newName。',
+      '3. create_quiz: 填写 tempQuizKey（例如 "new_quiz_1"）、title、quizDate（YYYY-MM-DD，未指定时使用今天日期）、maxScore（正数，未指定时默认 100）。',
+      '4. update_quiz: 填写 quizId、title、quizDate、maxScore。',
+      '5. upsert_score: 修改或新增学生某次小测成绩。已有学生必须填写 studentId（字符串），新添加的学生填写 tempStudentName（等于 add_student.name）；已有小测必须填写 quizId（字符串），新建的小测填写 tempQuizKey（等于 create_quiz.tempQuizKey）。同时填写 studentName、quizTitle、oldScore（原分数，无则 null）、newScore（新分数，null 表示缺考）。',
+      '6. delete_score: 删除某学生某次小测记录，填写 studentId、quizId、studentName、quizTitle、oldScore。',
+      '约束规则：',
+      '- summary 使用简体中文简洁总结本次拟变更内容，可使用基础 Markdown（加粗、列表），不要编造未识别到的成绩。',
+      '- 如果照片中部分数字模糊或有疑问，请在 summary 中明确提醒老师核对。',
+      '- 如果老师的指令只是提问或无需改动数据，请返回 actions: [] 并在 summary 中回答。',
+      '- 严格比对上下文中的现有学生 ID、小测 ID 和已有成绩，避免重复建表或覆盖未提及的记录。',
+    ].join('\n');
+
+    const contextPayloadText = [
+      `今天日期：${todayStr}`,
+      '当前数据库快照（只读上下文）：',
+      JSON.stringify({
+        students: studentsList,
+        quizzes: quizzesList,
+        scores: scoresList,
+      }),
+      prompt ? `老师指令：${prompt}` : '老师指令：请识别附件图片中的学生成绩信息并生成录入/修改提案。',
+    ].join('\n\n');
+
+    const userParts: Array<Record<string, unknown>> = [{ text: contextPayloadText }];
+    for (const img of parsedImages.images) {
+      userParts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.base64Data,
+        },
+      });
+    }
+
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const geminiPayload = {
+      systemInstruction: {
+        parts: [{ text: systemInstructionText }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: userParts,
+        },
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: AI_PROPOSAL_RESPONSE_SCHEMA,
+        thinkingConfig: {
+          thinkingLevel,
+        },
+      },
+    };
+
+    let geminiRes: Response;
+    try {
+      geminiRes = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(geminiPayload),
+      });
+    } catch {
+      return jsonResponse({ error: '连接 Gemini 服务失败，请稍后重试' }, 502);
+    }
+
+    if (!geminiRes.ok) {
+      let detail = '';
+      try {
+        const errBody = (await geminiRes.json()) as { error?: { message?: string } };
+        detail = errBody?.error?.message?.trim().slice(0, 200) ?? '';
+      } catch {
+        detail = '';
+      }
+      return jsonResponse(
+        { error: detail ? `Gemini 接口返回错误：${detail}` : `Gemini 接口返回错误（${geminiRes.status}）` },
+        502,
+      );
+    }
+
+    const geminiJson = (await geminiRes.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string; thought?: boolean }>;
+        };
+      }>;
+    };
+
+    const parts = geminiJson?.candidates?.[0]?.content?.parts ?? [];
+    const responseText = parts
+      .filter((p) => !p.thought && typeof p.text === 'string')
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
+
+    if (!responseText) {
+      return jsonResponse({ error: 'Gemini 未返回有效内容，请重试' }, 502);
+    }
+
+    let parsedProposal: { summary?: unknown; actions?: unknown };
+    try {
+      parsedProposal = JSON.parse(responseText) as { summary?: unknown; actions?: unknown };
+    } catch {
+      return jsonResponse({ error: 'Gemini 返回的 JSON 格式无法解析，请重试' }, 502);
+    }
+
+    const summary =
+      typeof parsedProposal.summary === 'string' && parsedProposal.summary.trim()
+        ? parsedProposal.summary.trim().slice(0, 4000)
+        : '已生成变更提案，请核对后决定是否写入。';
+
+    const actions = normalizeProposedActions(
+      parsedProposal.actions,
+      studentById,
+      studentIdByName,
+      quizById,
+      scoreLookup,
+      todayStr,
+    );
+
+    return jsonResponse({
+      ok: true,
+      summary,
+      actions,
+      model,
+    });
+  }
+
+  // POST /api/ai/apply-edits (Strict server-side validation + atomic D1 batch write)
+  if (path === '/api/ai/apply-edits' && method === 'POST') {
+    const body = await readJsonBody<{ actions?: unknown }>(request);
+    if (!body || !Array.isArray(body.actions)) {
+      return jsonResponse({ error: '变更清单格式无效' }, 400);
+    }
+    if (body.actions.length === 0) {
+      return jsonResponse({ error: '没有需要写入的变更' }, 400);
+    }
+    if (body.actions.length > AI_MAX_ACTIONS) {
+      return jsonResponse({ error: `单次最多应用 ${AI_MAX_ACTIONS} 条变更` }, 400);
+    }
+
+    const [studentsRes, quizzesRes] = await Promise.all([
+      db.prepare('SELECT id, name FROM students').all<{ id: number; name: string }>(),
+      db.prepare('SELECT id, title, quiz_date, max_score FROM quizzes').all<{
+        id: number;
+        title: string;
+        quiz_date: string;
+        max_score: number;
+      }>(),
+    ]);
+
+    const existingStudentsById = new Map<number, string>();
+    const simulatedNameById = new Map<number, string>();
+    for (const row of studentsRes.results ?? []) {
+      const id = Number(row.id);
+      const name = row.name.trim();
+      existingStudentsById.set(id, name);
+      simulatedNameById.set(id, name);
+    }
+
+    const existingQuizzesById = new Map<
+      number,
+      { title: string; quizDate: string; maxScore: number }
+    >();
+    const simulatedQuizMaxById = new Map<number, number>();
+    for (const row of quizzesRes.results ?? []) {
+      const id = Number(row.id);
+      const maxScore = Number(row.max_score);
+      existingQuizzesById.set(id, {
+        title: row.title,
+        quizDate: row.quiz_date,
+        maxScore,
+      });
+      simulatedQuizMaxById.set(id, maxScore);
+    }
+
+    const addStudents: Array<{ name: string }> = [];
+    const addStudentNameSet = new Set<string>();
+    const renameStudents: Array<{ studentId: number; newName: string }> = [];
+    const createQuizzes: Array<{
+      tempQuizKey: string;
+      title: string;
+      quizDate: string;
+      maxScore: number;
+    }> = [];
+    const createQuizByTempKey = new Map<string, { title: string; quizDate: string; maxScore: number }>();
+    const updateQuizzes: Array<{
+      quizId: number;
+      title: string;
+      quizDate: string;
+      maxScore: number;
+    }> = [];
+    const upsertScores: Array<{
+      studentId: number | null;
+      tempStudentName: string | null;
+      quizId: number | null;
+      tempQuizKey: string | null;
+      newScore: number | null;
+    }> = [];
+    const deleteScores: Array<{ studentId: number; quizId: number }> = [];
+
+    // Pre-validate every action before any D1 write occurs
+    for (let i = 0; i < body.actions.length; i++) {
+      const rawItem = body.actions[i];
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        return jsonResponse({ error: `第 ${i + 1} 条变更格式无效` }, 400);
+      }
+      const item = rawItem as Record<string, unknown>;
+      const type = typeof item.type === 'string' ? item.type : '';
+
+      if (type === 'add_student') {
+        const name =
+          typeof item.name === 'string' ? item.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH) : '';
+        if (!name) {
+          return jsonResponse({ error: `第 ${i + 1} 条新增学生姓名为空` }, 400);
+        }
+        if (addStudentNameSet.has(name)) {
+          return jsonResponse({ error: `已存在同名学生：${name}` }, 409);
+        }
+        addStudentNameSet.add(name);
+        addStudents.push({ name });
+      } else if (type === 'rename_student') {
+        const studentId = parseFlexiblePositiveIntId(item.studentId);
+        const newName =
+          typeof item.newName === 'string'
+            ? item.newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+            : '';
+        if (studentId === null || !existingStudentsById.has(studentId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条重命名学生不存在` }, 400);
+        }
+        if (!newName) {
+          return jsonResponse({ error: `第 ${i + 1} 条学生新姓名不能为空` }, 400);
+        }
+        simulatedNameById.set(studentId, newName);
+        renameStudents.push({ studentId, newName });
+      } else if (type === 'create_quiz') {
+        const tempQuizKey =
+          typeof item.tempQuizKey === 'string' ? item.tempQuizKey.trim().slice(0, 64) : '';
+        const title =
+          typeof item.title === 'string' ? item.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH) : '';
+        const quizDate = typeof item.quizDate === 'string' ? item.quizDate.trim() : '';
+        const maxScoreRaw = Number(item.maxScore);
+        if (!tempQuizKey) {
+          return jsonResponse({ error: `第 ${i + 1} 条新建小测缺少 tempQuizKey` }, 400);
+        }
+        if (createQuizByTempKey.has(tempQuizKey)) {
+          return jsonResponse({ error: `第 ${i + 1} 条新建小测 tempQuizKey 重复` }, 400);
+        }
+        if (!title) {
+          return jsonResponse({ error: `第 ${i + 1} 条新建小测名称为空` }, 400);
+        }
+        if (!QUIZ_DATE_REGEX.test(quizDate)) {
+          return jsonResponse({ error: `第 ${i + 1} 条新建小测日期格式无效` }, 400);
+        }
+        if (
+          !Number.isFinite(maxScoreRaw) ||
+          maxScoreRaw < 1 ||
+          maxScoreRaw > QUIZ_MAX_SCORE_LIMIT
+        ) {
+          return jsonResponse(
+            { error: `第 ${i + 1} 条新建小测满分需在 1 至 ${QUIZ_MAX_SCORE_LIMIT} 之间` },
+            400,
+          );
+        }
+        const maxScore = roundToOneDecimal(maxScoreRaw);
+        const entry = { tempQuizKey, title, quizDate, maxScore };
+        createQuizzes.push(entry);
+        createQuizByTempKey.set(tempQuizKey, { title, quizDate, maxScore });
+      } else if (type === 'update_quiz') {
+        const quizId = parseFlexiblePositiveIntId(item.quizId);
+        const title =
+          typeof item.title === 'string' ? item.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH) : '';
+        const quizDate = typeof item.quizDate === 'string' ? item.quizDate.trim() : '';
+        const maxScoreRaw = Number(item.maxScore);
+        if (quizId === null || !existingQuizzesById.has(quizId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条更新的小测不存在` }, 400);
+        }
+        if (!title) {
+          return jsonResponse({ error: `第 ${i + 1} 条小测名称为空` }, 400);
+        }
+        if (!QUIZ_DATE_REGEX.test(quizDate)) {
+          return jsonResponse({ error: `第 ${i + 1} 条小测日期格式无效` }, 400);
+        }
+        if (
+          !Number.isFinite(maxScoreRaw) ||
+          maxScoreRaw < 1 ||
+          maxScoreRaw > QUIZ_MAX_SCORE_LIMIT
+        ) {
+          return jsonResponse(
+            { error: `第 ${i + 1} 条小测满分需在 1 至 ${QUIZ_MAX_SCORE_LIMIT} 之间` },
+            400,
+          );
+        }
+        const maxScore = roundToOneDecimal(maxScoreRaw);
+        simulatedQuizMaxById.set(quizId, maxScore);
+        updateQuizzes.push({ quizId, title, quizDate, maxScore });
+      } else if (type === 'upsert_score') {
+        const studentId = parseFlexiblePositiveIntId(item.studentId);
+        const tempStudentName =
+          typeof item.tempStudentName === 'string'
+            ? item.tempStudentName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+            : null;
+        const quizId = parseFlexiblePositiveIntId(item.quizId);
+        const tempQuizKey =
+          typeof item.tempQuizKey === 'string' ? item.tempQuizKey.trim().slice(0, 64) : null;
+
+        if (studentId === null && !tempStudentName) {
+          return jsonResponse({ error: `第 ${i + 1} 条成绩缺少学生标识` }, 400);
+        }
+        if (studentId !== null && !existingStudentsById.has(studentId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条成绩对应的学生不存在` }, 400);
+        }
+        if (quizId === null && !tempQuizKey) {
+          return jsonResponse({ error: `第 ${i + 1} 条成绩缺少小测标识` }, 400);
+        }
+        if (quizId !== null && !existingQuizzesById.has(quizId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条成绩对应的小测不存在` }, 400);
+        }
+
+        let newScore: number | null = null;
+        if (item.newScore !== null && item.newScore !== undefined && item.newScore !== '') {
+          const num = Number(item.newScore);
+          if (!Number.isFinite(num)) {
+            return jsonResponse({ error: `第 ${i + 1} 条分数值无效` }, 400);
+          }
+          newScore = roundToOneDecimal(num);
+        }
+
+        upsertScores.push({
+          studentId,
+          tempStudentName: studentId === null ? tempStudentName : null,
+          quizId,
+          tempQuizKey: quizId === null ? tempQuizKey : null,
+          newScore,
+        });
+      } else if (type === 'delete_score') {
+        const studentId = parseFlexiblePositiveIntId(item.studentId);
+        const quizId = parseFlexiblePositiveIntId(item.quizId);
+        if (
+          studentId === null ||
+          !existingStudentsById.has(studentId) ||
+          quizId === null ||
+          !existingQuizzesById.has(quizId)
+        ) {
+          return jsonResponse({ error: `第 ${i + 1} 条删除成绩的目标不存在` }, 400);
+        }
+        deleteScores.push({ studentId, quizId });
+      } else {
+        return jsonResponse({ error: `第 ${i + 1} 条包含不支持的操作类型：${type}` }, 400);
+      }
+    }
+
+    // Check student name uniqueness after applying renames + additions
+    const finalNameSet = new Set<string>();
+    for (const [, name] of simulatedNameById.entries()) {
+      if (finalNameSet.has(name)) {
+        return jsonResponse({ error: `已存在同名学生：${name}` }, 409);
+      }
+      finalNameSet.add(name);
+    }
+    for (const item of addStudents) {
+      if (finalNameSet.has(item.name)) {
+        return jsonResponse({ error: `已存在同名学生：${item.name}` }, 409);
+      }
+      finalNameSet.add(item.name);
+    }
+
+    // Check all score references and bounds before writing anything
+    for (let i = 0; i < upsertScores.length; i++) {
+      const sc = upsertScores[i];
+      if (sc.studentId === null && (!sc.tempStudentName || !addStudentNameSet.has(sc.tempStudentName))) {
+        return jsonResponse({ error: `新增学生引用无效：${sc.tempStudentName ?? ''}` }, 400);
+      }
+      if (sc.quizId === null && (!sc.tempQuizKey || !createQuizByTempKey.has(sc.tempQuizKey))) {
+        return jsonResponse({ error: `新建小测引用无效：${sc.tempQuizKey ?? ''}` }, 400);
+      }
+      const maxScore =
+        sc.quizId !== null
+          ? (simulatedQuizMaxById.get(sc.quizId) ?? 100)
+          : (createQuizByTempKey.get(sc.tempQuizKey!)?.maxScore ?? 100);
+      if (sc.newScore !== null && (sc.newScore < 0 || sc.newScore > maxScore)) {
+        return jsonResponse({ error: `分数 ${sc.newScore} 超出 0 至 ${maxScore} 范围` }, 400);
+      }
+    }
+
+    const now = Date.now();
+    const createdStudentIdByName = new Map<string, number>();
+    const createdQuizIdByTempKey = new Map<string, number>();
+
+    // Phase 1: insert new students and quizzes to obtain real D1 row IDs
+    for (let i = 0; i < addStudents.length; i++) {
+      const st = addStudents[i];
+      const res = await db
+        .prepare('INSERT INTO students (name, parent_enabled, code_version, failed_attempts, created_at) VALUES (?, 1, 1, 0, ?)')
+        .bind(st.name, now + i)
+        .run();
+      const newId = Number(res.meta?.last_row_id ?? 0);
+      if (!Number.isSafeInteger(newId) || newId <= 0) {
+        return jsonResponse({ error: `创建学生失败：${st.name}` }, 500);
+      }
+      createdStudentIdByName.set(st.name, newId);
+    }
+
+    for (let i = 0; i < createQuizzes.length; i++) {
+      const qz = createQuizzes[i];
+      const res = await db
+        .prepare('INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)')
+        .bind(qz.title, qz.quizDate, qz.maxScore, now + i)
+        .run();
+      const newId = Number(res.meta?.last_row_id ?? 0);
+      if (!Number.isSafeInteger(newId) || newId <= 0) {
+        return jsonResponse({ error: `创建小测失败：${qz.title}` }, 500);
+      }
+      createdQuizIdByTempKey.set(qz.tempQuizKey, newId);
+    }
+
+    // Phase 2: atomically batch all renames, quiz updates, score upserts, and score deletes
+    const batchStatements: D1PreparedStatement[] = [];
+
+    for (const rn of renameStudents) {
+      batchStatements.push(
+        db.prepare('UPDATE students SET name = ? WHERE id = ?').bind(rn.newName, rn.studentId),
+      );
+    }
+
+    for (const uq of updateQuizzes) {
+      batchStatements.push(
+        db
+          .prepare('UPDATE quizzes SET title = ?, quiz_date = ?, max_score = ? WHERE id = ?')
+          .bind(uq.title, uq.quizDate, uq.maxScore, uq.quizId),
+      );
+    }
+
+    for (const sc of upsertScores) {
+      const resolvedStudentId =
+        sc.studentId !== null ? sc.studentId : createdStudentIdByName.get(sc.tempStudentName!)!;
+      const resolvedQuizId =
+        sc.quizId !== null ? sc.quizId : createdQuizIdByTempKey.get(sc.tempQuizKey!)!;
+      batchStatements.push(
+        db
+          .prepare(
+            `INSERT INTO scores (student_id, quiz_id, score, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(student_id, quiz_id)
+             DO UPDATE SET score = excluded.score, updated_at = excluded.updated_at`,
+          )
+          .bind(resolvedStudentId, resolvedQuizId, sc.newScore, now),
+      );
+    }
+
+    for (const del of deleteScores) {
+      batchStatements.push(
+        db
+          .prepare('DELETE FROM scores WHERE student_id = ? AND quiz_id = ?')
+          .bind(del.studentId, del.quizId),
+      );
+    }
+
+    if (batchStatements.length > 0) {
+      await db.batch(batchStatements);
+    }
+
+    return jsonResponse({
+      ok: true,
+      appliedCount:
+        addStudents.length +
+        renameStudents.length +
+        createQuizzes.length +
+        updateQuizzes.length +
+        upsertScores.length +
+        deleteScores.length,
+      createdStudents: addStudents.length,
+      renamedStudents: renameStudents.length,
+      createdQuizzes: createQuizzes.length,
+      updatedQuizzes: updateQuizzes.length,
+      upsertedScores: upsertScores.length,
+      deletedScores: deleteScores.length,
+    });
+  }
+
   return jsonResponse({ error: '未找到接口路径' }, 404);
 }
+
+const AI_MAX_IMAGES = 4;
+const AI_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const AI_MAX_TOTAL_IMAGE_BYTES = 6 * 1024 * 1024;
+const AI_MAX_ACTIONS = 500;
+const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const AI_PROPOSAL_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    summary: { type: 'STRING' },
+    actions: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          type: {
+            type: 'STRING',
+            enum: [
+              'add_student',
+              'rename_student',
+              'create_quiz',
+              'update_quiz',
+              'upsert_score',
+              'delete_score',
+            ],
+          },
+          name: { type: 'STRING', nullable: true },
+          studentId: { type: 'STRING', nullable: true },
+          tempStudentName: { type: 'STRING', nullable: true },
+          oldName: { type: 'STRING', nullable: true },
+          newName: { type: 'STRING', nullable: true },
+          quizId: { type: 'STRING', nullable: true },
+          tempQuizKey: { type: 'STRING', nullable: true },
+          title: { type: 'STRING', nullable: true },
+          quizDate: { type: 'STRING', nullable: true },
+          maxScore: { type: 'NUMBER', nullable: true },
+          studentName: { type: 'STRING', nullable: true },
+          quizTitle: { type: 'STRING', nullable: true },
+          oldScore: { type: 'NUMBER', nullable: true },
+          newScore: { type: 'NUMBER', nullable: true },
+        },
+        required: ['type'],
+      },
+    },
+  },
+  required: ['summary', 'actions'],
+};
+
+function parseThinkingLevel(raw: unknown): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' {
+  if (typeof raw === 'string') {
+    const upper = raw.trim().toUpperCase();
+    if (
+      upper === 'MINIMAL' ||
+      upper === 'LOW' ||
+      upper === 'MEDIUM' ||
+      upper === 'HIGH' ||
+      upper === 'XHIGH'
+    ) {
+      return upper;
+    }
+  }
+  return 'LOW';
+}
+
+function parseFlexiblePositiveIntId(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    return parsePositiveIntId(raw.trim());
+  }
+  return null;
+}
+
+function sanitizeAiImages(raw: unknown):
+  | { images: Array<{ mimeType: string; base64Data: string }> }
+  | { error: string } {
+  if (raw === undefined || raw === null) return { images: [] };
+  if (!Array.isArray(raw)) {
+    return { error: '图片参数格式无效' };
+  }
+  if (raw.length > AI_MAX_IMAGES) {
+    return { error: `单次最多上传 ${AI_MAX_IMAGES} 张图片` };
+  }
+
+  let totalBytes = 0;
+  const images: Array<{ mimeType: string; base64Data: string }> = [];
+
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { error: `第 ${i + 1} 张图片格式无效` };
+    }
+    const obj = item as Record<string, unknown>;
+    const mimeType = typeof obj.mimeType === 'string' ? obj.mimeType.trim().toLowerCase() : '';
+    const base64Data =
+      typeof obj.base64Data === 'string' ? obj.base64Data.trim().replace(/\s+/g, '') : '';
+
+    if (!AI_ALLOWED_IMAGE_MIME.has(mimeType)) {
+      return { error: `第 ${i + 1} 张图片类型不支持，仅支持 JPEG、PNG、WebP` };
+    }
+    if (!base64Data || !AI_BASE64_REGEX.test(base64Data)) {
+      return { error: `第 ${i + 1} 张图片数据无效` };
+    }
+
+    const padding = base64Data.endsWith('==') ? 2 : base64Data.endsWith('=') ? 1 : 0;
+    const approxBytes = Math.max(0, Math.floor((base64Data.length * 3) / 4) - padding);
+    if (approxBytes > AI_MAX_IMAGE_BYTES) {
+      return { error: `第 ${i + 1} 张图片超过 4 MB 限制` };
+    }
+    totalBytes += approxBytes;
+    if (totalBytes > AI_MAX_TOTAL_IMAGE_BYTES) {
+      return { error: '图片总大小超过 6 MB 限制，请减少数量或压缩后重试' };
+    }
+
+    images.push({ mimeType, base64Data });
+  }
+
+  return { images };
+}
+
+function normalizeProposedActions(
+  rawActions: unknown,
+  studentById: Map<string, string>,
+  studentIdByName: Map<string, string>,
+  quizById: Map<string, { title: string; quizDate: string; maxScore: number }>,
+  scoreLookup: Map<string, number>,
+  todayStr: string,
+): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawActions)) return [];
+  const results: Array<Record<string, unknown>> = [];
+
+  for (const rawItem of rawActions.slice(0, AI_MAX_ACTIONS)) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    const type = typeof item.type === 'string' ? item.type.trim() : '';
+
+    if (type === 'add_student') {
+      const name =
+        typeof item.name === 'string' ? item.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH) : '';
+      if (!name || studentIdByName.has(name)) continue;
+      results.push({ type: 'add_student', name });
+    } else if (type === 'rename_student') {
+      const parsedId = parseFlexiblePositiveIntId(item.studentId);
+      if (parsedId === null) continue;
+      const sid = String(parsedId);
+      const authoritativeOldName = studentById.get(sid);
+      const newName =
+        typeof item.newName === 'string'
+          ? item.newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+          : '';
+      if (!authoritativeOldName || !newName || authoritativeOldName === newName) continue;
+      results.push({
+        type: 'rename_student',
+        studentId: sid,
+        oldName: authoritativeOldName,
+        newName,
+      });
+    } else if (type === 'create_quiz') {
+      const tempQuizKey =
+        typeof item.tempQuizKey === 'string' ? item.tempQuizKey.trim().slice(0, 64) : '';
+      const title =
+        typeof item.title === 'string' ? item.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH) : '';
+      const rawDate = typeof item.quizDate === 'string' ? item.quizDate.trim() : '';
+      const quizDate = QUIZ_DATE_REGEX.test(rawDate) ? rawDate : todayStr;
+      const maxScoreNum = Number(item.maxScore);
+      const maxScore =
+        Number.isFinite(maxScoreNum) && maxScoreNum >= 1 && maxScoreNum <= QUIZ_MAX_SCORE_LIMIT
+          ? roundToOneDecimal(maxScoreNum)
+          : 100;
+      if (!tempQuizKey || !title) continue;
+      results.push({
+        type: 'create_quiz',
+        tempQuizKey,
+        title,
+        quizDate,
+        maxScore,
+      });
+    } else if (type === 'update_quiz') {
+      const parsedId = parseFlexiblePositiveIntId(item.quizId);
+      if (parsedId === null) continue;
+      const qid = String(parsedId);
+      const existing = quizById.get(qid);
+      if (!existing) continue;
+      const title =
+        typeof item.title === 'string' && item.title.trim()
+          ? item.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH)
+          : existing.title;
+      const rawDate = typeof item.quizDate === 'string' ? item.quizDate.trim() : '';
+      const quizDate = QUIZ_DATE_REGEX.test(rawDate) ? rawDate : existing.quizDate;
+      const maxScoreNum = Number(item.maxScore);
+      const maxScore =
+        Number.isFinite(maxScoreNum) && maxScoreNum >= 1 && maxScoreNum <= QUIZ_MAX_SCORE_LIMIT
+          ? roundToOneDecimal(maxScoreNum)
+          : existing.maxScore;
+      results.push({
+        type: 'update_quiz',
+        quizId: qid,
+        title,
+        quizDate,
+        maxScore,
+      });
+    } else if (type === 'upsert_score') {
+      const parsedSid = parseFlexiblePositiveIntId(item.studentId);
+      const parsedQid = parseFlexiblePositiveIntId(item.quizId);
+      let studentId: string | null =
+        parsedSid !== null && studentById.has(String(parsedSid)) ? String(parsedSid) : null;
+      const tempStudentName =
+        !studentId && typeof item.tempStudentName === 'string' && item.tempStudentName.trim()
+          ? item.tempStudentName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+          : null;
+      if (!studentId && tempStudentName && studentIdByName.has(tempStudentName)) {
+        studentId = studentIdByName.get(tempStudentName)!;
+      }
+
+      const quizId: string | null =
+        parsedQid !== null && quizById.has(String(parsedQid)) ? String(parsedQid) : null;
+      const tempQuizKey =
+        !quizId && typeof item.tempQuizKey === 'string' && item.tempQuizKey.trim()
+          ? item.tempQuizKey.trim().slice(0, 64)
+          : null;
+
+      if ((!studentId && !tempStudentName) || (!quizId && !tempQuizKey)) continue;
+
+      const studentName = studentId
+        ? studentById.get(studentId)!
+        : (tempStudentName ?? (typeof item.studentName === 'string' ? item.studentName.trim() : ''));
+      const quizTitle = quizId
+        ? quizById.get(quizId)!.title
+        : (typeof item.quizTitle === 'string' ? item.quizTitle.trim() : '');
+
+      const authoritativeOldScore =
+        studentId && quizId
+          ? (scoreLookup.get(`${studentId}:${quizId}`) ?? null)
+          : null;
+
+      let newScore: number | null = null;
+      if (item.newScore !== null && item.newScore !== undefined && item.newScore !== '') {
+        const num = Number(item.newScore);
+        if (!Number.isFinite(num) || num < 0 || num > QUIZ_MAX_SCORE_LIMIT) continue;
+        newScore = roundToOneDecimal(num);
+      }
+
+      results.push({
+        type: 'upsert_score',
+        studentId,
+        tempStudentName: studentId ? null : tempStudentName,
+        quizId,
+        tempQuizKey: quizId ? null : tempQuizKey,
+        studentName,
+        quizTitle,
+        oldScore: authoritativeOldScore,
+        newScore,
+      });
+    } else if (type === 'delete_score') {
+      const parsedSid = parseFlexiblePositiveIntId(item.studentId);
+      const parsedQid = parseFlexiblePositiveIntId(item.quizId);
+      if (parsedSid === null || parsedQid === null) continue;
+      const sid = String(parsedSid);
+      const qid = String(parsedQid);
+      const studentName = studentById.get(sid);
+      const quiz = quizById.get(qid);
+      if (!studentName || !quiz) continue;
+      const authoritativeOldScore = scoreLookup.get(`${sid}:${qid}`) ?? null;
+      results.push({
+        type: 'delete_score',
+        studentId: sid,
+        quizId: qid,
+        studentName,
+        quizTitle: quiz.title,
+        oldScore: authoritativeOldScore,
+      });
+    }
+  }
+
+  return results;
+}
+

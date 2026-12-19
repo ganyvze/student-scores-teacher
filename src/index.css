@@ -335,3 +335,116 @@
   }
 }
 
+@keyframes thinking-rainbow-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.thinking-rainbow-fill {
+  background: linear-gradient(
+    90deg,
+    #3b82f6 0%,
+    #10b981 18%,
+    #facc15 36%,
+    #ef4444 50%,
+    #3b82f6 68%,
+    #10b981 84%,
+    #facc15 100%
+  );
+  background-size: 200% 100%;
+  animation: thinking-rainbow-flow 2.8s linear infinite;
+}
+
+.thinking-rainbow-border {
+  border-color: transparent;
+  background-image:
+    linear-gradient(var(--bg-page), var(--bg-page)),
+    linear-gradient(
+      90deg,
+      #3b82f6 0%,
+      #10b981 18%,
+      #facc15 36%,
+      #ef4444 50%,
+      #3b82f6 68%,
+      #10b981 84%,
+      #facc15 100%
+    );
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  background-size: 100% 100%, 200% 100%;
+  animation: thinking-rainbow-flow 2.8s linear infinite;
+}
+
+.thinking-rainbow-text {
+  background: linear-gradient(
+    90deg,
+    #3b82f6 0%,
+    #10b981 20%,
+    #eab308 38%,
+    #ef4444 55%,
+    #3b82f6 75%,
+    #10b981 92%,
+    #eab308 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thinking-rainbow-flow 2.8s linear infinite;
+}
+
+@property --ai-glow-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes apple-ai-orbit {
+  0% {
+    --ai-glow-angle: 0deg;
+  }
+  100% {
+    --ai-glow-angle: 360deg;
+  }
+}
+
+.apple-ai-ring {
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    #3b82f6 0deg,
+    #10b981 90deg,
+    #facc15 180deg,
+    #ef4444 270deg,
+    #3b82f6 360deg
+  );
+  animation: apple-ai-orbit 3.6s linear infinite;
+}
+
+.apple-ai-halo {
+  background: conic-gradient(
+    from var(--ai-glow-angle),
+    rgba(59, 130, 246, 0.78) 0deg,
+    rgba(16, 185, 129, 0.78) 90deg,
+    rgba(250, 204, 21, 0.78) 180deg,
+    rgba(239, 68, 68, 0.78) 270deg,
+    rgba(59, 130, 246, 0.78) 360deg
+  );
+  animation: apple-ai-orbit 3.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-rainbow-fill,
+  .thinking-rainbow-border,
+  .thinking-rainbow-text,
+  .apple-ai-ring,
+  .apple-ai-halo {
+    animation: none;
+  }
+}

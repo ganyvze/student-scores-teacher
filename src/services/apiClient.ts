@@ -1,4 +1,11 @@
-import type { Quiz, Student } from '../types/gradebook';
+import type {
+  AiAction,
+  AiApplyResponse,
+  AiProposalResponse,
+  AiThinkingLevel,
+  Quiz,
+  Student,
+} from '../types/gradebook';
 
 export interface HealthCheckResult {
   backendAvailable: boolean;
@@ -260,4 +267,20 @@ export async function fetchParentAppUrlApi(): Promise<{ ok: boolean; parentAppUr
   return apiRequest('/api/settings/parent-url', { method: 'GET' });
 }
 
+export async function proposeAiEditsApi(input: {
+  prompt: string;
+  images: Array<{ mimeType: string; base64Data: string }>;
+  thinkingLevel: AiThinkingLevel;
+}): Promise<AiProposalResponse> {
+  return apiRequest<AiProposalResponse>('/api/ai/propose-edits', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
 
+export async function applyAiEditsApi(actions: AiAction[]): Promise<AiApplyResponse> {
+  return apiRequest<AiApplyResponse>('/api/ai/apply-edits', {
+    method: 'POST',
+    body: JSON.stringify({ actions }),
+  });
+}
