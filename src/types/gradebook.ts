@@ -77,6 +77,7 @@ export interface ClassMetrics {
   latestMaxScore: number | null;
   latestAttendedCount: number;
   fullScoreCount: number | null;
+  fullScoreNames: string[];
   latestHighestValue: number | null;
   latestHighestNames: string[];
   deltaFromPrevious: number | null;

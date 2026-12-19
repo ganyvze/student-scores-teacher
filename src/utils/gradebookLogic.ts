@@ -126,6 +126,17 @@ export function calculateQuizClassAverage(
   return roundToOneDecimal(sum / values.length);
 }
 
+export function getQuizFullScoreNames(quiz: Quiz, students: Student[]): string[] {
+  const names: string[] = [];
+  for (const student of students) {
+    const score = quiz.scores[student.id];
+    if (typeof score === 'number' && Number.isFinite(score) && score >= quiz.maxScore - 1e-6) {
+      names.push(student.name);
+    }
+  }
+  return names;
+}
+
 export function computeStudentMetrics(
   studentId: string,
   sortedQuizzes: Quiz[],
@@ -287,6 +298,7 @@ export function computeClassMetrics(
       latestMaxScore: null,
       latestAttendedCount: 0,
       fullScoreCount: null,
+      fullScoreNames: [],
       latestHighestValue: null,
       latestHighestNames: [],
       deltaFromPrevious: null,
@@ -301,9 +313,13 @@ export function computeClassMetrics(
       ? quizzesWithScores[quizzesWithScores.length - 2]
       : null;
 
-  const fullScoreCount = latest.entries.filter(
+  const fullScoreEntries = latest.entries.filter(
     (entry) => entry.raw >= latest.quiz.maxScore - 1e-6,
-  ).length;
+  );
+  const fullScoreCount = fullScoreEntries.length;
+  const fullScoreNames = fullScoreEntries
+    .map((entry) => studentNameById.get(entry.studentId))
+    .filter((name): name is string => Boolean(name));
   const highestValue = Math.max(...latest.entries.map((entry) => entry.value));
   const highestNames = latest.entries
     .filter((entry) => Math.abs(entry.value - highestValue) < 1e-6)
@@ -316,6 +332,7 @@ export function computeClassMetrics(
     latestMaxScore: latest.quiz.maxScore,
     latestAttendedCount: latest.entries.length,
     fullScoreCount,
+    fullScoreNames,
     latestHighestValue: roundToOneDecimal(highestValue),
     latestHighestNames: highestNames,
     deltaFromPrevious: previous

@@ -1,5 +1,7 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useEffect, useState, type KeyboardEvent } from 'react';
 import {
+  Check,
+  Copy,
   Download,
   Pencil,
   Plus,
@@ -7,12 +9,14 @@ import {
   Trash2,
   TrendingUp,
   Users,
+  X,
 } from 'lucide-react';
 import type { Quiz, Student } from '../types/gradebook';
 import {
   calculateQuizClassAverage,
   calculateStudentAverage,
   generateGradebookCsv,
+  getQuizFullScoreNames,
   parseScoreInput,
 } from '../utils/gradebookLogic';
 
@@ -35,6 +39,31 @@ interface EditingCell {
   error: string | null;
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function GradebookTable({
   students,
   quizzes,
@@ -49,12 +78,43 @@ export function GradebookTable({
   const [searchQuery, setSearchQuery] = useState('');
   const [editingCell, setEditingCell] = useState<EditingCell | null>(null);
   const [confirmDeleteQuizId, setConfirmDeleteQuizId] = useState<string | null>(null);
+  const [fullScoreQuizId, setFullScoreQuizId] = useState<string | null>(null);
+  const [copiedFullScore, setCopiedFullScore] = useState(false);
+
+  const activeFullScoreQuiz = fullScoreQuizId
+    ? quizzes.find((q) => q.id === fullScoreQuizId) ?? null
+    : null;
+  const activeFullScoreNames = activeFullScoreQuiz
+    ? getQuizFullScoreNames(activeFullScoreQuiz, students)
+    : [];
+  const activeFullScoreText = activeFullScoreNames.join('、');
+
+  useEffect(() => {
+    if (!fullScoreQuizId) return;
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFullScoreQuizId(null);
+        setCopiedFullScore(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [fullScoreQuizId]);
 
   const filteredStudents = searchQuery.trim()
     ? students.filter((s) =>
         s.name.toLowerCase().includes(searchQuery.trim().toLowerCase()),
       )
     : students;
+
+  async function handleCopyFullScoreNames() {
+    if (!activeFullScoreText) return;
+    const ok = await copyTextToClipboard(activeFullScoreText);
+    if (ok) {
+      setCopiedFullScore(true);
+      window.setTimeout(() => setCopiedFullScore(false), 2000);
+    }
+  }
 
   function startEditCell(quiz: Quiz, student: Student) {
     const current = quiz.scores[student.id];
@@ -273,8 +333,21 @@ export function GradebookTable({
                         <div className="text-[11px] font-normal text-[var(--text-muted)] font-mono-num text-left whitespace-nowrap">
                           {quiz.date} · 满分 {quiz.maxScore}
                         </div>
-                        <div className="text-[11px] font-normal text-[var(--text-faint)] font-mono-num text-left">
-                          均分 {classAvg !== null ? classAvg : '—'}
+                        <div className="flex items-center gap-2 text-[11px] font-normal font-mono-num text-left whitespace-nowrap">
+                          <span className="text-[var(--text-faint)]">
+                            均分 {classAvg !== null ? classAvg : '—'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCopiedFullScore(false);
+                              setFullScoreQuizId(quiz.id);
+                            }}
+                            aria-label={`查看 ${quiz.title} 满分名单`}
+                            className="font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap shrink-0"
+                          >
+                            满分名单
+                          </button>
                         </div>
                       </div>
                     </th>
@@ -399,6 +472,93 @@ export function GradebookTable({
           </table>
         </div>
       </div>
+
+      {activeFullScoreQuiz && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: 'var(--bg-overlay)' }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="quiz-full-score-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setFullScoreQuizId(null);
+              setCopiedFullScore(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-md bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl flex flex-col max-h-[80vh] shadow-xl">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-default)]">
+              <div>
+                <h3
+                  id="quiz-full-score-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
+                  满分名单
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                  共 {activeFullScoreNames.length} 人
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setFullScoreQuizId(null);
+                  setCopiedFullScore(false);
+                }}
+                aria-label="关闭满分名单窗口"
+                className="p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto">
+              {activeFullScoreNames.length === 0 ? (
+                <p className="text-sm text-[var(--text-faint)] py-6 text-center border border-dashed border-[var(--border-default)] rounded-lg">
+                  本次小测暂无满分学生
+                </p>
+              ) : (
+                <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-4 py-3 text-sm leading-relaxed text-[var(--text-primary)] break-words select-all">
+                  {activeFullScoreText}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-[var(--border-default)]">
+              {activeFullScoreNames.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFullScoreNames()}
+                  className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-lg transition-colors whitespace-nowrap"
+                >
+                  {copiedFullScore ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      复制
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setFullScoreQuizId(null);
+                  setCopiedFullScore(false);
+                }}
+                className="h-9 px-3.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

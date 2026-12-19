@@ -10,6 +10,7 @@ import {
   computeClassMetrics,
   computeStudentMetrics,
   generateGradebookCsv,
+  getQuizFullScoreNames,
   parseScoreInput,
   parseStudentNamesBatch,
   sortQuizzesChronologically,
@@ -147,6 +148,17 @@ test('calculateQuizClassAverage excludes absent students', () => {
   assert.equal(calculateQuizClassAverage(quiz3, 'percent'), 84.8);
 });
 
+test('getQuizFullScoreNames returns student names with full score in roster order', () => {
+  const { students, quizzes } = createFixtureDataset();
+  const quiz = {
+    ...quizzes[0],
+    maxScore: 100,
+    scores: { stu_5: 100, stu_1: 100, stu_3: 99, stu_2: 100 },
+  };
+  assert.deepEqual(getQuizFullScoreNames(quiz, students), ['林思雨', '陈浩然', '刘若曦']);
+  assert.deepEqual(getQuizFullScoreNames(quizzes[0], students), []);
+});
+
 test('generateGradebookCsv includes UTF-8 BOM, headers, absent marker, and student average', () => {
   const { students, quizzes } = createFixtureDataset();
   const sorted = sortQuizzesChronologically(quizzes);
@@ -196,6 +208,7 @@ test('computeClassMetrics calculates latest avg, full-score count, highest, and 
   const rawMetrics = computeClassMetrics(students, sorted, 'raw');
   assert.equal(rawMetrics.latestAverage, 85.8);
   assert.equal(rawMetrics.fullScoreCount, 0);
+  assert.deepEqual(rawMetrics.fullScoreNames, []);
   assert.equal(rawMetrics.latestHighestValue, 95);
   assert.deepEqual(rawMetrics.latestHighestNames, ['林思雨']);
   assert.equal(rawMetrics.deltaFromPrevious, 2.8);
@@ -212,6 +225,7 @@ test('computeClassMetrics calculates latest avg, full-score count, highest, and 
   ];
   const tieMetrics = computeClassMetrics(students, tiedQuizzes, 'raw');
   assert.equal(tieMetrics.fullScoreCount, 2);
+  assert.deepEqual(tieMetrics.fullScoreNames, ['林思雨', '陈浩然']);
   assert.equal(tieMetrics.latestHighestValue, 100);
   assert.deepEqual(tieMetrics.latestHighestNames, ['林思雨', '陈浩然']);
 });

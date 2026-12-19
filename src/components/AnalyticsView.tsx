@@ -290,7 +290,7 @@ export function AnalyticsView({
     onSelectStudent(cycleIds[nextIdx]);
   }
 
-  function renderDeltaCard(delta: number | null, subtitle: string) {
+  function renderDeltaCard(delta: number | null) {
     return (
       <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-5">
         <div className="text-xs font-medium text-[var(--text-muted)]">较上次小测变化</div>
@@ -334,17 +334,9 @@ export function AnalyticsView({
             </span>
           )}
         </div>
-        <div className="mt-1.5 text-xs text-[var(--text-muted)]">{subtitle}</div>
       </div>
     );
   }
-
-  const highestNamesLabel =
-    classMetrics.latestHighestNames.length === 0
-      ? '暂无记录'
-      : classMetrics.latestHighestNames.length === 1
-        ? classMetrics.latestHighestNames[0]
-        : `${classMetrics.latestHighestNames[0]} 等 ${classMetrics.latestHighestNames.length} 人`;
 
   return (
     <div className="space-y-6">
@@ -515,9 +507,6 @@ export function AnalyticsView({
                 '—'
               )}
             </div>
-            <div className="mt-1.5 text-xs text-[var(--text-muted)] truncate">
-              {classMetrics.latestQuizTitle ?? '暂无已录入成绩的小测'}
-            </div>
           </div>
 
           <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-5">
@@ -531,11 +520,6 @@ export function AnalyticsView({
               ) : (
                 '—'
               )}
-            </div>
-            <div className="mt-1.5 text-xs text-[var(--text-muted)] tabular-nums">
-              {classMetrics.latestAttendedCount > 0
-                ? `本次参考 ${classMetrics.latestAttendedCount} 人`
-                : '暂无参考人数'}
             </div>
           </div>
 
@@ -553,17 +537,9 @@ export function AnalyticsView({
                 '—'
               )}
             </div>
-            <div className="mt-1.5 text-xs text-[var(--text-muted)] truncate">
-              {highestNamesLabel}
-            </div>
           </div>
 
-          {renderDeltaCard(
-            classMetrics.deltaFromPrevious,
-            classMetrics.deltaFromPrevious === null
-              ? '需至少 2 次有成绩的小测'
-              : '对比前一次小测均分',
-          )}
+          {renderDeltaCard(classMetrics.deltaFromPrevious)}
         </div>
       ) : (
         studentMetrics && (
@@ -584,9 +560,6 @@ export function AnalyticsView({
                   '—'
                 )}
               </div>
-              <div className="mt-1.5 text-xs text-[var(--text-muted)] truncate">
-                {studentMetrics.latestQuizTitle ?? '暂无参加的小测'}
-              </div>
             </div>
 
             <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-5">
@@ -602,9 +575,6 @@ export function AnalyticsView({
                 ) : (
                   '—'
                 )}
-              </div>
-              <div className="mt-1.5 text-xs text-[var(--text-muted)] tabular-nums">
-                已参加 {studentMetrics.attendedCount} / {studentMetrics.totalQuizCount} 次小测
               </div>
             </div>
 
@@ -622,17 +592,9 @@ export function AnalyticsView({
                   '—'
                 )}
               </div>
-              <div className="mt-1.5 text-xs text-[var(--text-muted)]">
-                历次小测最高记录
-              </div>
             </div>
 
-            {renderDeltaCard(
-              studentMetrics.deltaFromPrevious,
-              studentMetrics.deltaFromPrevious === null
-                ? '需至少参加 2 次小测'
-                : '对比前一次已参加测验',
-            )}
+            {renderDeltaCard(studentMetrics.deltaFromPrevious)}
           </div>
         )
       )}
