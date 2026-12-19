@@ -6,8 +6,37 @@
     <title>简记成绩</title>
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('jianji_theme_v1');
+          var prefs = raw ? JSON.parse(raw) : {};
+          var mode =
+            prefs.mode === 'light' || prefs.mode === 'dark' || prefs.mode === 'system'
+              ? prefs.mode
+              : 'system';
+          var accent =
+            prefs.accent === 'blue' ||
+            prefs.accent === 'slate' ||
+            prefs.accent === 'emerald' ||
+            prefs.accent === 'violet' ||
+            prefs.accent === 'amber'
+              ? prefs.accent
+              : 'blue';
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
+          var root = document.documentElement;
+          root.setAttribute('data-theme', resolved);
+          root.setAttribute('data-accent', accent);
+          root.classList.toggle('dark', resolved === 'dark');
+          root.style.colorScheme = resolved;
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#F8FAFC] text-[#0F172A] antialiased">
+  <body class="bg-[var(--bg-page)] text-[var(--text-primary)] antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -43,3 +43,48 @@ export interface ChartPoint {
   classPercentAverage: number | null;
   attendedCount: number;
 }
+
+export interface BoxPlotStats {
+  count: number;
+  min: number;
+  q1: number;
+  median: number;
+  q3: number;
+  max: number;
+  mean: number;
+  iqr: number;
+  whiskerLow: number;
+  whiskerHigh: number;
+  outliers: number[];
+}
+
+export interface ClassMetrics {
+  latestAverage: number | null;
+  latestQuizTitle: string | null;
+  latestMaxScore: number | null;
+  latestAttendedCount: number;
+  fullScoreCount: number | null;
+  latestHighestValue: number | null;
+  latestHighestNames: string[];
+  deltaFromPrevious: number | null;
+  quizWithScoresCount: number;
+  totalQuizCount: number;
+}
+
+export interface ClassChartPoint {
+  quizId: string;
+  title: string;
+  date: string;
+  maxScore: number;
+  classAverage: number | null;
+  classPercentAverage: number | null;
+  attendedCount: number;
+  fullScoreCount: number;
+  highestRaw: number | null;
+  highestPercent: number | null;
+  rawValues: number[];
+  percentValues: number[];
+  rawBoxPlot: BoxPlotStats | null;
+  percentBoxPlot: BoxPlotStats | null;
+}
+

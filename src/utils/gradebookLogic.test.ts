@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Quiz, Student } from '../types/gradebook';
 import {
+  buildClassChartSeries,
   buildStudentChartSeries,
+  calculateBoxPlotStats,
   calculateQuizClassAverage,
   calculateStudentAverage,
+  computeClassMetrics,
   computeStudentMetrics,
   generateGradebookCsv,
   parseScoreInput,
@@ -152,3 +155,79 @@ test('generateGradebookCsv includes UTF-8 BOM, headers, absent marker, and stude
   assert.equal(csv.startsWith('\uFEFF学生姓名,'), true);
   assert.match(csv, /张子涵,72,75,缺考,80,85,78/);
 });
+
+test('calculateBoxPlotStats handles empty, single, standard, and outlier datasets', () => {
+  assert.equal(calculateBoxPlotStats([]), null);
+
+  const single = calculateBoxPlotStats([88]);
+  assert.deepEqual(single, {
+    count: 1,
+    min: 88,
+    q1: 88,
+    median: 88,
+    q3: 88,
+    max: 88,
+    mean: 88,
+    iqr: 0,
+    whiskerLow: 88,
+    whiskerHigh: 88,
+    outliers: [],
+  });
+
+  // [10, 70, 75, 80, 82, 85, 88, 90, 95] -> q1=75, median=82, q3=88, iqr=13
+  // lowerFence = 75 - 19.5 = 55.5 -> 10 is outlier, whiskerLow=70
+  const withOutlier = calculateBoxPlotStats([88, 10, 75, 95, 82, 70, 90, 85, 80]);
+  assert.ok(withOutlier);
+  assert.equal(withOutlier.q1, 75);
+  assert.equal(withOutlier.median, 82);
+  assert.equal(withOutlier.q3, 88);
+  assert.equal(withOutlier.iqr, 13);
+  assert.equal(withOutlier.whiskerLow, 70);
+  assert.equal(withOutlier.whiskerHigh, 95);
+  assert.deepEqual(withOutlier.outliers, [10]);
+});
+
+test('computeClassMetrics calculates latest avg, full-score count, highest, and delta', () => {
+  const { students, quizzes } = createFixtureDataset();
+  const sorted = sortQuizzesChronologically(quizzes);
+
+  // Quiz 5 scores: stu_1:95, stu_2:89, stu_3:85, stu_4:91, stu_5:82, stu_6:73 (avg 85.8)
+  // Quiz 4 scores: stu_1:90, stu_2:84, stu_3:80, stu_4:93, stu_5:74, stu_6:77 (avg 83.0)
+  const rawMetrics = computeClassMetrics(students, sorted, 'raw');
+  assert.equal(rawMetrics.latestAverage, 85.8);
+  assert.equal(rawMetrics.fullScoreCount, 0);
+  assert.equal(rawMetrics.latestHighestValue, 95);
+  assert.deepEqual(rawMetrics.latestHighestNames, ['林思雨']);
+  assert.equal(rawMetrics.deltaFromPrevious, 2.8);
+  assert.equal(rawMetrics.latestAttendedCount, 6);
+
+  // Full score count with ties
+  const tiedQuizzes: Quiz[] = [
+    ...sorted.slice(0, 4),
+    {
+      ...sorted[4],
+      maxScore: 100,
+      scores: { stu_1: 100, stu_2: 100, stu_3: 80 },
+    },
+  ];
+  const tieMetrics = computeClassMetrics(students, tiedQuizzes, 'raw');
+  assert.equal(tieMetrics.fullScoreCount, 2);
+  assert.equal(tieMetrics.latestHighestValue, 100);
+  assert.deepEqual(tieMetrics.latestHighestNames, ['林思雨', '陈浩然']);
+});
+
+test('buildClassChartSeries returns class averages, full-score counts, and box plot stats', () => {
+  const { quizzes } = createFixtureDataset();
+  const sorted = sortQuizzesChronologically(quizzes);
+  const series = buildClassChartSeries(sorted);
+
+  assert.equal(series.length, 5);
+  // Quiz 3 (max 50): 44, 43, 46, 38, 41 -> avg 42.4, pct avg 84.8
+  assert.equal(series[2].maxScore, 50);
+  assert.equal(series[2].classAverage, 42.4);
+  assert.equal(series[2].classPercentAverage, 84.8);
+  assert.equal(series[2].attendedCount, 5);
+  assert.equal(series[2].rawBoxPlot?.median, 43);
+  assert.equal(series[2].percentBoxPlot?.median, 86);
+});
+

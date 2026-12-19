@@ -29,18 +29,18 @@ export class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-          <div className="max-w-md w-full bg-white border border-[#E2E8F0] rounded-xl p-6">
-            <h2 className="text-lg font-semibold text-[#0F172A] mb-2">
+        <div className="min-h-screen bg-[var(--bg-page)] flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-6">
+            <h2 className="text-lg font-semibold text-[var(--text-primary)] mb-2">
               页面加载遇到问题
             </h2>
-            <p className="text-sm text-[#475569] mb-4 leading-relaxed">
+            <p className="text-sm text-[var(--text-secondary)] mb-4 leading-relaxed">
               系统未能完成当前数据操作，您可以刷新页面后重试。
             </p>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="px-4 py-2 text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg transition-colors"
+              className="px-4 py-2 text-sm font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-lg transition-colors"
             >
               重新加载页面
             </button>

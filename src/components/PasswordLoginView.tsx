@@ -32,25 +32,30 @@ export function PasswordLoginView({
   }
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
-      <div className="w-full max-w-sm bg-white border border-[#E2E8F0] rounded-xl p-7">
+    <div className="min-h-screen bg-[var(--bg-page)] flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-7">
         <div className="flex items-center gap-2.5 mb-2">
-          <div className="w-8 h-8 rounded-lg bg-[#F1F5F9] flex items-center justify-center text-[#0F172A]">
+          <div className="w-8 h-8 rounded-lg bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--text-primary)]">
             <Lock className="w-4 h-4" />
           </div>
-          <h1 className="text-lg font-bold tracking-tight text-[#0F172A]">
+          <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
             简记成绩
           </h1>
         </div>
 
-        <p className="text-xs text-[#64748B] mb-6 leading-relaxed">
+        <p className="text-xs text-[var(--text-muted)] mb-6 leading-relaxed">
           请输入访问密码以进入成绩录入与分析工作台
         </p>
 
         {!passwordConfigured ? (
           <div
             role="alert"
-            className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] rounded-lg p-3.5 text-xs leading-relaxed"
+            className="border rounded-lg p-3.5 text-xs leading-relaxed"
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-text)',
+            }}
           >
             尚未配置 <code className="font-mono-num font-semibold">ACCESS_PASSWORD</code> 环境变量。请在 Cloudflare Pages 设置中添加访问密码后重新部署。
           </div>
@@ -59,7 +64,7 @@ export function PasswordLoginView({
             <div>
               <label
                 htmlFor="access-password-input"
-                className="block text-xs font-medium text-[#475569] mb-1.5"
+                className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
               >
                 访问密码
               </label>
@@ -71,12 +76,12 @@ export function PasswordLoginView({
                 autoFocus
                 autoComplete="current-password"
                 placeholder="请输入访问密码"
-                className="w-full h-10 px-3 text-sm bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                className="w-full h-10 px-3 text-sm bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)] placeholder:text-[var(--text-faint)]"
               />
             </div>
 
             {error && (
-              <p className="text-xs text-[#DC2626]" role="alert">
+              <p className="text-xs" role="alert" style={{ color: 'var(--danger-text)' }}>
                 {error}
               </p>
             )}
@@ -84,7 +89,7 @@ export function PasswordLoginView({
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-10 text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg transition-colors"
+              className="w-full h-10 text-sm font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 rounded-lg transition-colors"
             >
               {submitting ? '验证中...' : '进入工作台'}
             </button>

@@ -2,12 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, LogOut } from 'lucide-react';
 import type { Quiz, Student } from './types/gradebook';
 import {
+  CLASS_SCOPE_ID,
   QUIZ_MAX_SCORE_LIMIT,
   QUIZ_TITLE_MAX_LENGTH,
   roundToOneDecimal,
   sortQuizzesChronologically,
   STUDENT_NAME_MAX_LENGTH,
 } from './utils/gradebookLogic';
+import {
+  applyThemeToDocument,
+  loadThemePreferences,
+  saveThemePreferences,
+  type AccentColor,
+  type ThemeMode,
+  type ThemePreferences,
+} from './utils/theme';
 import {
   ApiError,
   checkBackendHealth,
@@ -34,6 +43,7 @@ import { GradebookTable } from './components/GradebookTable';
 import { AnalyticsView } from './components/AnalyticsView';
 import { StudentManagerModal } from './components/StudentManagerModal';
 import { QuizEntryModal } from './components/QuizEntryModal';
+import { ThemePopover } from './components/ThemePopover';
 
 type ActiveTab = 'gradebook' | 'analytics';
 type StorageMode = 'detecting' | 'cloudflare' | 'local';
@@ -61,6 +71,38 @@ function GradebookApp() {
   } | null>(null);
   const [undoing, setUndoing] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  const [themePrefs, setThemePrefs] = useState<ThemePreferences>(() =>
+    loadThemePreferences(),
+  );
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    return applyThemeToDocument(loadThemePreferences(), Boolean(prefersDark));
+  });
+
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const sync = () => {
+      const nextResolved = applyThemeToDocument(themePrefs, Boolean(media?.matches));
+      setResolvedTheme(nextResolved);
+    };
+    sync();
+    saveThemePreferences(themePrefs);
+
+    if (themePrefs.mode !== 'system' || !media) return;
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, [themePrefs]);
+
+  function handleChangeThemeMode(mode: ThemeMode) {
+    setThemePrefs((prev) => ({ ...prev, mode }));
+  }
+
+  function handleChangeThemeAccent(accent: AccentColor) {
+    setThemePrefs((prev) => ({ ...prev, accent }));
+  }
 
   const scheduleToastHide = useCallback((delayMs: number) => {
     if (toastTimerRef.current) {
@@ -144,6 +186,7 @@ function GradebookApp() {
   const sortedQuizzes = useMemo(() => sortQuizzesChronologically(quizzes), [quizzes]);
 
   useEffect(() => {
+    if (selectedStudentId === CLASS_SCOPE_ID) return;
     if (
       students.length > 0 &&
       (!selectedStudentId || !students.some((s) => s.id === selectedStudentId))
@@ -357,8 +400,8 @@ function GradebookApp() {
 
   if (storageMode === 'detecting') {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
-        <div className="text-xs text-[#64748B]">正在连接服务...</div>
+      <div className="min-h-screen bg-[var(--bg-page)] flex items-center justify-center p-6">
+        <div className="text-xs text-[var(--text-muted)]">正在连接服务...</div>
       </div>
     );
   }
@@ -373,12 +416,12 @@ function GradebookApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
+    <div className="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col">
       {/* Top Navigation Bar */}
-      <header className="bg-white border-b border-[#E2E8F0] sticky top-0 z-30">
+      <header className="bg-[var(--bg-card)] border-b border-[var(--border-default)] sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
           {/* Zone 1: Brand Wordmark */}
-          <span className="text-base font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
+          <span className="text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
             简记成绩
           </span>
 
@@ -390,8 +433,8 @@ function GradebookApp() {
               aria-current={activeTab === 'gradebook' ? 'page' : undefined}
               className={`h-full inline-flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'gradebook'
-                  ? 'border-[#2563EB] text-[#0F172A]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                  ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               成绩录入与总表
@@ -402,27 +445,33 @@ function GradebookApp() {
               aria-current={activeTab === 'analytics' ? 'page' : undefined}
               className={`h-full inline-flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'analytics'
-                  ? 'border-[#2563EB] text-[#0F172A]'
-                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                  ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               成绩变化分析
             </button>
           </nav>
 
-          {/* Zone 3: Auth Action / Mode Label */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Theme Switcher + Auth Action / Mode Label */}
+          <div className="flex items-center gap-2 shrink-0">
+            <ThemePopover
+              preferences={themePrefs}
+              resolvedMode={resolvedTheme}
+              onChangeMode={handleChangeThemeMode}
+              onChangeAccent={handleChangeThemeAccent}
+            />
             {storageMode === 'cloudflare' ? (
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#475569] hover:text-[#0F172A] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                <LogOut className="w-3.5 h-3.5 text-[#64748B]" />
+                <LogOut className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                 退出登录
               </button>
             ) : (
-              <span className="text-xs text-[#64748B] whitespace-nowrap">
+              <span className="text-xs text-[var(--text-muted)] whitespace-nowrap hidden sm:inline">
                 本地预览模式
               </span>
             )}
@@ -431,7 +480,7 @@ function GradebookApp() {
 
         {/* Mobile Tab Sub-bar */}
         <nav
-          className="flex md:hidden border-t border-[#F1F5F9] px-4 gap-6 h-10"
+          className="flex md:hidden border-t border-[var(--border-subtle)] px-4 gap-6 h-10"
           aria-label="移动端功能导航"
         >
           <button
@@ -440,8 +489,8 @@ function GradebookApp() {
             aria-current={activeTab === 'gradebook' ? 'page' : undefined}
             className={`h-full inline-flex items-center text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'gradebook'
-                ? 'border-[#2563EB] text-[#0F172A]'
-                : 'border-transparent text-[#64748B]'
+                ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                : 'border-transparent text-[var(--text-muted)]'
             }`}
           >
             成绩录入与总表
@@ -452,8 +501,8 @@ function GradebookApp() {
             aria-current={activeTab === 'analytics' ? 'page' : undefined}
             className={`h-full inline-flex items-center text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'analytics'
-                ? 'border-[#2563EB] text-[#0F172A]'
-                : 'border-transparent text-[#64748B]'
+                ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                : 'border-transparent text-[var(--text-muted)]'
             }`}
           >
             成绩变化分析
@@ -466,7 +515,12 @@ function GradebookApp() {
         {apiErrorBanner && (
           <div
             role="alert"
-            className="bg-[#FEF2F2] border border-[#FECACA] text-[#B91C1C] rounded-xl px-4 py-2.5 text-xs"
+            className="rounded-xl px-4 py-2.5 text-xs border"
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-text)',
+            }}
           >
             {apiErrorBanner}
           </div>
@@ -537,7 +591,12 @@ function GradebookApp() {
             scheduleToastHide(toastMode === 'saved' ? 3500 : 1500);
           }
         }}
-        className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-[#0F172A] text-white text-xs font-medium shadow-sm transition-all duration-150 ${
+        style={{
+          backgroundColor: 'var(--bg-toast)',
+          borderColor: 'var(--border-toast)',
+          color: 'var(--text-toast)',
+        }}
+        className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-3.5 py-2 rounded-lg border text-xs font-medium shadow-sm transition-all duration-150 ${
           savedToastVisible
             ? 'opacity-100 translate-y-0 pointer-events-auto'
             : 'opacity-0 translate-y-2 pointer-events-none'
@@ -554,7 +613,8 @@ function GradebookApp() {
               type="button"
               disabled={undoing}
               onClick={() => void handleUndo()}
-              className="text-[#93C5FD] hover:text-white disabled:opacity-50 font-medium transition-colors"
+              className="hover:opacity-80 disabled:opacity-50 font-medium transition-opacity"
+              style={{ color: 'var(--toast-action)' }}
             >
               {undoing ? '撤销中...' : '撤销'}
             </button>

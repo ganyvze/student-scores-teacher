@@ -149,15 +149,19 @@ export function QuizEntryModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: 'var(--bg-overlay)' }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="quiz-entry-title"
     >
-      <div className="w-full max-w-2xl bg-white border border-[#E2E8F0] rounded-xl flex flex-col max-h-[90vh]">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8F0]">
+      <div className="w-full max-w-2xl bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl flex flex-col max-h-[90vh]">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border-default)]">
           <div>
-            <h2 id="quiz-entry-title" className="text-base font-semibold text-[#0F172A]">
+            <h2
+              id="quiz-entry-title"
+              className="text-base font-semibold text-[var(--text-primary)]"
+            >
               {editingQuiz ? '编辑小测与成绩' : '新建小测并录入成绩'}
             </h2>
           </div>
@@ -165,7 +169,7 @@ export function QuizEntryModal({
             type="button"
             onClick={onClose}
             aria-label="关闭小测录入窗口"
-            className="p-2 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg transition-colors"
+            className="p-2 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -177,7 +181,7 @@ export function QuizEntryModal({
               <div className="sm:col-span-1">
                 <label
                   htmlFor="quiz-title-input"
-                  className="block text-xs font-medium text-[#475569] mb-1.5"
+                  className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
                 >
                   名称
                 </label>
@@ -187,14 +191,14 @@ export function QuizEntryModal({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   maxLength={QUIZ_TITLE_MAX_LENGTH}
-                  className="w-full h-10 px-3 text-sm bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                  className="w-full h-10 px-3 text-sm bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="quiz-date-input"
-                  className="block text-xs font-medium text-[#475569] mb-1.5"
+                  className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
                 >
                   日期
                 </label>
@@ -203,14 +207,14 @@ export function QuizEntryModal({
                   type="date"
                   value={date}
                   onChange={(e) => setDate(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono-num bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                  className="w-full h-10 px-3 text-sm font-mono-num bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="quiz-maxscore-input"
-                  className="block text-xs font-medium text-[#475569] mb-1.5"
+                  className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
                 >
                   满分
                 </label>
@@ -222,44 +226,47 @@ export function QuizEntryModal({
                   step="any"
                   value={maxScoreText}
                   onChange={(e) => setMaxScoreText(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono-num bg-white border border-[#E2E8F0] rounded-lg focus:outline-none focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15"
+                  className="w-full h-10 px-3 text-sm font-mono-num bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
             </div>
 
             <div>
               <div className="mb-2.5">
-                <h3 className="text-xs font-medium text-[#475569]">学生成绩录入表</h3>
+                <h3 className="text-xs font-medium text-[var(--text-secondary)]">
+                  学生成绩录入表
+                </h3>
               </div>
 
               {students.length === 0 ? (
-                <div className="py-8 px-4 text-center border border-dashed border-[#E2E8F0] rounded-lg text-sm text-[#64748B]">
+                <div className="py-8 px-4 text-center border border-dashed border-[var(--border-default)] rounded-lg text-sm text-[var(--text-muted)]">
                   当前暂无学生名单，保存后可随时添加学生并补录分数。
                 </div>
               ) : (
-                <div className="border border-[#E2E8F0] rounded-lg overflow-hidden">
+                <div className="border border-[var(--border-default)] rounded-lg overflow-hidden">
                   <table className="w-full text-sm">
-                    <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs text-[#64748B]">
+                    <thead className="bg-[var(--bg-hover)] border-b border-[var(--border-default)] text-xs text-[var(--text-muted)]">
                       <tr>
                         <th className="text-left font-medium px-4 py-2.5 w-14">序号</th>
                         <th className="text-left font-medium px-4 py-2.5">学生姓名</th>
-                        <th className="text-right font-medium px-4 py-2.5 w-44">
-                          得分
-                        </th>
+                        <th className="text-right font-medium px-4 py-2.5 w-44">得分</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#F1F5F9]">
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
                       {students.map((student, index) => {
                         const rawVal = draftScores[student.id] ?? '';
                         const check = isMaxValid
                           ? parseScoreInput(rawVal, parsedMaxScore)
                           : { valid: true, value: null };
                         return (
-                          <tr key={student.id} className="hover:bg-[#F8FAFC] transition-colors">
-                            <td className="px-4 py-2 text-xs text-[#94A3B8] font-mono-num">
+                          <tr
+                            key={student.id}
+                            className="hover:bg-[var(--bg-hover)] transition-colors"
+                          >
+                            <td className="px-4 py-2 text-xs text-[var(--text-faint)] font-mono-num">
                               {String(index + 1).padStart(2, '0')}
                             </td>
-                            <td className="px-4 py-2 font-medium text-[#0F172A]">
+                            <td className="px-4 py-2 font-medium text-[var(--text-primary)]">
                               {student.name}
                             </td>
                             <td className="px-4 py-1.5 text-right">
@@ -278,11 +285,16 @@ export function QuizEntryModal({
                                 }
                                 onKeyDown={(e) => handleScoreKeyDown(index, e)}
                                 aria-label={`${student.name} 的得分`}
-                                className={`w-28 h-8 px-2.5 text-right text-sm font-mono-num bg-white border rounded-md focus:outline-none transition-colors ${
+                                className="w-28 h-8 px-2.5 text-right text-sm font-mono-num bg-[var(--bg-input)] text-[var(--text-primary)] border rounded-md focus:outline-none transition-colors"
+                                style={
                                   check.valid
-                                    ? 'border-[#E2E8F0] focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/15'
-                                    : 'border-[#DC2626] bg-[#FEF2F2] text-[#B91C1C]'
-                                }`}
+                                    ? { borderColor: 'var(--border-default)' }
+                                    : {
+                                        borderColor: 'var(--danger-solid)',
+                                        backgroundColor: 'var(--danger-bg)',
+                                        color: 'var(--danger-text)',
+                                      }
+                                }
                               />
                             </td>
                           </tr>
@@ -295,17 +307,17 @@ export function QuizEntryModal({
             </div>
 
             {formError && (
-              <p className="text-xs text-[#DC2626]" role="alert">
+              <p className="text-xs" role="alert" style={{ color: 'var(--danger-text)' }}>
                 {formError}
               </p>
             )}
           </div>
 
-          <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-[#E2E8F0] bg-[#F8FAFC] rounded-b-xl">
+          <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-[var(--border-default)] bg-[var(--bg-hover)] rounded-b-xl">
             <button
               type="button"
               onClick={onClose}
-              className="h-9 px-4 text-sm font-medium text-[#475569] hover:text-[#0F172A] bg-white border border-[#E2E8F0] rounded-lg transition-colors"
+              className="h-9 px-4 text-sm font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-card)] border border-[var(--border-default)] rounded-lg transition-colors"
             >
               取消
             </button>
@@ -313,7 +325,7 @@ export function QuizEntryModal({
               ref={saveButtonRef}
               type="submit"
               disabled={submitting}
-              className="h-9 px-4 text-sm font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg transition-colors"
+              className="h-9 px-4 text-sm font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 rounded-lg transition-colors"
             >
               {submitting ? '保存中...' : editingQuiz ? '保存修改' : '保存小测成绩'}
             </button>
