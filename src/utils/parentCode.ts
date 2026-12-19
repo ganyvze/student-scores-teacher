@@ -78,3 +78,52 @@ export function generateParentCodeCsv(
   const lines = [headers, ...rows].map((row) => row.map(escapeCsvCell).join(','));
   return `\uFEFF${lines.join('\r\n')}`;
 }
+
+export const QR_TOKEN_BYTES = 24;
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function generateQrToken(): string {
+  const bytes = new Uint8Array(QR_TOKEN_BYTES);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64Url(bytes);
+}
+
+export async function hashQrToken(salt: string, qrToken: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`${salt}:${qrToken}`),
+  );
+  return bytesToLowerHex(new Uint8Array(digest));
+}
+
+export function normalizeParentAppUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function isValidParentAppUrl(raw: string): boolean {
+  const trimmed = normalizeParentAppUrl(raw);
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function buildParentQrUrl(
+  parentAppUrl: string,
+  studentId: string,
+  qrToken: string,
+): string {
+  const base = normalizeParentAppUrl(parentAppUrl);
+  if (!base) return '';
+  return `${base}/?sid=${encodeURIComponent(studentId)}&qt=${encodeURIComponent(qrToken)}`;
+}

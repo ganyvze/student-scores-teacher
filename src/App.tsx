@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, LogOut } from 'lucide-react';
-import type { GeneratedParentCodeItem, Quiz, Student } from './types/gradebook';
+import type {
+  BatchQrCodesResult,
+  GeneratedParentCodeItem,
+  Quiz,
+  Student,
+  StudentQrCodeResult,
+} from './types/gradebook';
 import {
   CLASS_SCOPE_ID,
   QUIZ_MAX_SCORE_LIMIT,
@@ -10,10 +16,15 @@ import {
   STUDENT_NAME_MAX_LENGTH,
 } from './utils/gradebookLogic';
 import {
+  buildParentQrUrl,
   generateParentCode,
   generateParentCodeSalt,
+  generateQrToken,
   getParentAccessStatus,
   hashParentCode,
+  hashQrToken,
+  isValidParentAppUrl,
+  normalizeParentAppUrl,
 } from './utils/parentCode';
 import {
   applyThemeToDocument,
@@ -31,8 +42,10 @@ import {
   createStudentsApi,
   deleteQuizApi,
   deleteStudentApi,
+  fetchBatchQrCodesApi,
   fetchGradebook,
   fetchSessionStatus,
+  fetchStudentQrCodeApi,
   generateParentCodeApi,
   loginWithPassword,
   logoutSession,
@@ -53,6 +66,17 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { StudentManagerModal } from './components/StudentManagerModal';
 import { QuizEntryModal } from './components/QuizEntryModal';
 import { ThemePopover } from './components/ThemePopover';
+import { QrCodeModal } from './components/QrCodeModal';
+import { BatchQrPrintView } from './components/BatchQrPrintView';
+
+function getPreviewParentAppUrl(): string {
+  const raw =
+    typeof import.meta.env.VITE_PARENT_APP_URL === 'string'
+      ? import.meta.env.VITE_PARENT_APP_URL
+      : '';
+  const normalized = normalizeParentAppUrl(raw);
+  return normalized && isValidParentAppUrl(normalized) ? normalized : '';
+}
 
 type ActiveTab = 'gradebook' | 'analytics';
 type StorageMode = 'detecting' | 'cloudflare' | 'local';
@@ -80,6 +104,21 @@ function GradebookApp() {
   } | null>(null);
   const [undoing, setUndoing] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+
+  // In-memory QR tokens for local preview mode (never persisted to localStorage)
+  const localQrTokensRef = useRef<Map<string, string>>(new Map());
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrModalLoading, setQrModalLoading] = useState(false);
+  const [qrModalResult, setQrModalResult] = useState<StudentQrCodeResult | null>(null);
+  const [qrModalError, setQrModalError] = useState<string | null>(null);
+
+  const [batchQrOpen, setBatchQrOpen] = useState(false);
+  const [batchQrLoading, setBatchQrLoading] = useState(false);
+  const [batchQrResult, setBatchQrResult] = useState<BatchQrCodesResult | null>(null);
+  const [batchQrError, setBatchQrError] = useState<string | null>(null);
+
+  const [externalOneTimeItem, setExternalOneTimeItem] =
+    useState<GeneratedParentCodeItem | null>(null);
 
   const [themePrefs, setThemePrefs] = useState<ThemePreferences>(() =>
     loadThemePreferences(),
@@ -251,6 +290,7 @@ function GradebookApp() {
           return {
             ...s,
             hasParentCode: current.hasParentCode,
+            hasQrToken: current.hasQrToken,
             parentEnabled: current.parentEnabled,
             codeVersion: current.codeVersion,
             isParentLocked: current.isParentLocked,
@@ -363,6 +403,7 @@ function GradebookApp() {
           name: res.name,
           code: res.code,
           codeVersion: res.codeVersion,
+          qrUrl: res.qrUrl,
         };
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -377,14 +418,19 @@ function GradebookApp() {
     if (!target) throw new Error('学生不存在');
     const code = generateParentCode();
     const salt = generateParentCodeSalt();
-    // Compute hash with the exact same algorithm as the Cloudflare Worker (never store plaintext)
+    const qrToken = generateQrToken();
+    // Compute hashes with the exact same algorithm as Cloudflare Pages Functions (never store plaintext)
     await hashParentCode(salt, code);
+    await hashQrToken(salt, qrToken);
+    localQrTokensRef.current.set(studentId, qrToken);
+    const parentAppUrl = getPreviewParentAppUrl();
     const nextVersion = (target.codeVersion ?? 0) + 1;
     const nextStudents = students.map((s) =>
       s.id === studentId
         ? {
             ...s,
             hasParentCode: true,
+            hasQrToken: true,
             parentEnabled: true,
             codeVersion: nextVersion,
             isParentLocked: false,
@@ -399,6 +445,7 @@ function GradebookApp() {
       name: target.name,
       code,
       codeVersion: nextVersion,
+      qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, target.id, qrToken) : undefined,
     };
   }
 
@@ -421,16 +468,21 @@ function GradebookApp() {
     const targets = students.filter((s) => getParentAccessStatus(s) === 'unset');
     if (targets.length === 0) return [];
 
+    const parentAppUrl = getPreviewParentAppUrl();
     const generatedById = new Map<string, GeneratedParentCodeItem>();
     for (const target of targets) {
       const code = generateParentCode();
       const salt = generateParentCodeSalt();
+      const qrToken = generateQrToken();
       await hashParentCode(salt, code);
+      await hashQrToken(salt, qrToken);
+      localQrTokensRef.current.set(target.id, qrToken);
       generatedById.set(target.id, {
         studentId: target.id,
         name: target.name,
         code,
         codeVersion: (target.codeVersion ?? 0) + 1,
+        qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, target.id, qrToken) : undefined,
       });
     }
 
@@ -441,6 +493,7 @@ function GradebookApp() {
       return {
         ...s,
         hasParentCode: true,
+        hasQrToken: true,
         parentEnabled: true,
         codeVersion: item.codeVersion,
         isParentLocked: false,
@@ -473,6 +526,128 @@ function GradebookApp() {
     );
     setStudents(nextStudents);
     savePreviewGradebook(nextStudents, quizzes);
+  }
+
+  async function handleViewQrCode(studentId: string) {
+    setQrModalOpen(true);
+    setQrModalLoading(true);
+    setQrModalResult(null);
+    setQrModalError(null);
+
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await fetchStudentQrCodeApi(studentId);
+        setQrModalResult(res);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setQrModalOpen(false);
+          setAuthenticated(false);
+          return;
+        }
+        setQrModalError(err instanceof Error ? err.message : '读取二维码失败，请重试');
+      } finally {
+        setQrModalLoading(false);
+      }
+      return;
+    }
+
+    const target = students.find((s) => s.id === studentId);
+    if (!target) {
+      setQrModalError('学生不存在');
+      setQrModalLoading(false);
+      return;
+    }
+
+    let qrToken = localQrTokensRef.current.get(studentId);
+    if (!qrToken) {
+      qrToken = generateQrToken();
+      const salt = generateParentCodeSalt();
+      await hashQrToken(salt, qrToken);
+      localQrTokensRef.current.set(studentId, qrToken);
+      const nextStudents = students.map((s) =>
+        s.id === studentId ? { ...s, hasQrToken: true } : s,
+      );
+      setStudents(nextStudents);
+      savePreviewGradebook(nextStudents, quizzes);
+    }
+
+    const parentAppUrl = getPreviewParentAppUrl();
+    setQrModalResult({
+      ok: true,
+      studentId: target.id,
+      name: target.name,
+      parentAppUrl,
+      qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, target.id, qrToken) : '',
+      hasParentCode: target.hasParentCode,
+      parentEnabled: target.parentEnabled,
+      codeVersion: target.codeVersion,
+      decryptFailed: false,
+    });
+    setQrModalLoading(false);
+  }
+
+  async function handleOpenBatchPrintQr() {
+    setBatchQrOpen(true);
+    setBatchQrLoading(true);
+    setBatchQrResult(null);
+    setBatchQrError(null);
+
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await fetchBatchQrCodesApi();
+        setBatchQrResult(res);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setBatchQrOpen(false);
+          setAuthenticated(false);
+          return;
+        }
+        setBatchQrError(err instanceof Error ? err.message : '加载全班二维码失败，请重试');
+      } finally {
+        setBatchQrLoading(false);
+      }
+      return;
+    }
+
+    const parentAppUrl = getPreviewParentAppUrl();
+    const items = await Promise.all(
+      students.map(async (student) => {
+        let qrToken = localQrTokensRef.current.get(student.id);
+        if (!qrToken) {
+          qrToken = generateQrToken();
+          const salt = generateParentCodeSalt();
+          await hashQrToken(salt, qrToken);
+          localQrTokensRef.current.set(student.id, qrToken);
+        }
+        return {
+          studentId: student.id,
+          name: student.name,
+          qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, student.id, qrToken) : '',
+        };
+      }),
+    );
+
+    setBatchQrResult({
+      ok: true,
+      parentAppUrl,
+      items,
+      decryptFailedStudents: [],
+    });
+    setBatchQrLoading(false);
+  }
+
+  async function handleResetCredentialsFromQr(studentId: string) {
+    setQrModalOpen(false);
+    setQrModalResult(null);
+    setQrModalError(null);
+    try {
+      const item = await handleGenerateParentCode(studentId);
+      if (item) {
+        setExternalOneTimeItem(item);
+      }
+    } catch (err) {
+      setApiErrorBanner(err instanceof Error ? err.message : '重置凭据失败，请重试');
+    }
   }
 
   async function handleSaveQuiz(input: {
@@ -582,7 +757,8 @@ function GradebookApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col">
+    <>
+    <div id="app-shell" className="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col">
       {/* Top Navigation Bar */}
       <header className="bg-[var(--bg-card)] border-b border-[var(--border-default)] sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
@@ -735,6 +911,10 @@ function GradebookApp() {
         onGenerateParentCode={handleGenerateParentCode}
         onBatchGenerateParentCodes={handleBatchGenerateParentCodes}
         onToggleParentAccess={handleToggleParentAccess}
+        onViewQrCode={(id) => void handleViewQrCode(id)}
+        onOpenBatchPrintQr={() => void handleOpenBatchPrintQr()}
+        externalOneTimeItem={externalOneTimeItem}
+        onClearExternalOneTimeItem={() => setExternalOneTimeItem(null)}
       />
 
       <QuizEntryModal
@@ -791,6 +971,24 @@ function GradebookApp() {
         )}
       </div>
     </div>
+
+    <QrCodeModal
+      isOpen={qrModalOpen}
+      loading={qrModalLoading}
+      result={qrModalResult}
+      errorMessage={qrModalError}
+      onClose={() => setQrModalOpen(false)}
+      onResetCredentials={(id) => void handleResetCredentialsFromQr(id)}
+    />
+
+    <BatchQrPrintView
+      isOpen={batchQrOpen}
+      loading={batchQrLoading}
+      result={batchQrResult}
+      errorMessage={batchQrError}
+      onClose={() => setBatchQrOpen(false)}
+    />
+    </>
   );
 }
 

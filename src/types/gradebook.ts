@@ -4,6 +4,7 @@ export interface Student {
   name: string;
   isSample: boolean;
   hasParentCode?: boolean;
+  hasQrToken?: boolean;
   parentEnabled?: boolean;
   codeVersion?: number;
   isParentLocked?: boolean;
@@ -16,6 +17,33 @@ export interface GeneratedParentCodeItem {
   name: string;
   code: string;
   codeVersion: number;
+  qrUrl?: string;
+}
+
+export interface StudentQrCodeResult {
+  ok: boolean;
+  studentId: string;
+  name: string;
+  qrUrl?: string;
+  parentAppUrl: string;
+  hasParentCode?: boolean;
+  parentEnabled?: boolean;
+  codeVersion?: number;
+  decryptFailed?: boolean;
+  error?: string;
+}
+
+export interface BatchQrCodeItem {
+  studentId: string;
+  name: string;
+  qrUrl: string;
+}
+
+export interface BatchQrCodesResult {
+  ok: boolean;
+  parentAppUrl: string;
+  items: BatchQrCodeItem[];
+  decryptFailedStudents: Array<{ studentId: string; name: string }>;
 }
 
 export type ParentAccessStatus = 'unset' | 'enabled' | 'disabled';

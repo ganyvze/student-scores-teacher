@@ -24,6 +24,8 @@ export interface Env {
   DB?: D1Database;
   ACCESS_PASSWORD?: string;
   SESSION_SECRET?: string;
+  COOKIE_SECRET?: string;
+  PARENT_APP_URL?: string;
 }
 
 export interface PagesContext {
@@ -43,6 +45,8 @@ interface StudentRow {
   name: string;
   parent_code_hash: string | null;
   parent_code_salt: string | null;
+  qr_token_hash: string | null;
+  qr_token_enc: string | null;
   code_version: number | null;
   parent_enabled: number | null;
   failed_attempts: number | null;
@@ -88,10 +92,14 @@ const NUMERIC_ID_REGEX = /^\d{1,18}$/;
 const PARENT_CODE_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PARENT_CODE_LENGTH = 8;
 const PARENT_CODE_SALT_BYTES = 16;
+const QR_TOKEN_BYTES = 24;
+const QR_AES_IV_BYTES = 12;
 
 const REQUIRED_STUDENT_COLUMNS: Array<{ name: string; definition: string }> = [
   { name: 'parent_code_hash', definition: 'TEXT' },
   { name: 'parent_code_salt', definition: 'TEXT' },
+  { name: 'qr_token_hash', definition: 'TEXT' },
+  { name: 'qr_token_enc', definition: 'TEXT' },
   { name: 'code_version', definition: 'INTEGER DEFAULT 1' },
   { name: 'parent_enabled', definition: 'INTEGER DEFAULT 1' },
   { name: 'failed_attempts', definition: 'INTEGER DEFAULT 0' },
@@ -157,6 +165,109 @@ export async function hashParentCode(salt: string, code: string): Promise<string
     textEncoder.encode(`${salt}:${normalizedCode}`),
   );
   return bytesToLowerHex(new Uint8Array(digest));
+}
+
+export function generateQrToken(): string {
+  const bytes = new Uint8Array(QR_TOKEN_BYTES);
+  crypto.getRandomValues(bytes);
+  return toBase64Url(bytes);
+}
+
+export async function hashQrToken(salt: string, qrToken: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`${salt}:${qrToken}`),
+  );
+  return bytesToLowerHex(new Uint8Array(digest));
+}
+
+function getQrEncryptionSecretSource(env: Env): string | null {
+  const cookieSecret = env.COOKIE_SECRET?.trim();
+  if (cookieSecret) return cookieSecret;
+  const accessPassword = env.ACCESS_PASSWORD?.trim();
+  if (accessPassword) return accessPassword;
+  return null;
+}
+
+async function deriveQrAesKey(env: Env): Promise<CryptoKey> {
+  const secret = getQrEncryptionSecretSource(env);
+  if (!secret) {
+    throw new Error('COOKIE_SECRET or ACCESS_PASSWORD is not configured');
+  }
+  const keyBytes = await crypto.subtle.digest('SHA-256', textEncoder.encode(secret));
+  return crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+export async function encryptQrToken(qrToken: string, env: Env): Promise<string> {
+  const key = await deriveQrAesKey(env);
+  const iv = new Uint8Array(new ArrayBuffer(QR_AES_IV_BYTES));
+  crypto.getRandomValues(iv);
+  const cipherBuffer = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    textEncoder.encode(qrToken),
+  );
+  return `${toBase64Url(iv)}.${toBase64Url(new Uint8Array(cipherBuffer))}`;
+}
+
+export async function decryptQrToken(
+  encrypted: string | null | undefined,
+  env: Env,
+): Promise<string | null> {
+  if (!encrypted) return null;
+  const parts = encrypted.split('.');
+  if (parts.length !== 2) return null;
+  const iv = fromBase64Url(parts[0]);
+  const cipherBytes = fromBase64Url(parts[1]);
+  if (!iv || !cipherBytes || iv.length !== QR_AES_IV_BYTES) return null;
+  try {
+    const key = await deriveQrAesKey(env);
+    const plainBuffer = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      cipherBytes,
+    );
+    return textDecoder.decode(plainBuffer);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeParentAppUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+function isValidParentAppUrl(raw: string): boolean {
+  const trimmed = normalizeParentAppUrl(raw);
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function buildParentQrUrl(
+  parentAppUrl: string,
+  studentId: string | number,
+  qrToken: string,
+): string {
+  const base = normalizeParentAppUrl(parentAppUrl);
+  if (!base) return '';
+  return `${base}/?sid=${encodeURIComponent(String(studentId))}&qt=${encodeURIComponent(qrToken)}`;
+}
+
+function resolveParentAppUrl(env: Env): string {
+  const fromEnv =
+    typeof env.PARENT_APP_URL === 'string' ? normalizeParentAppUrl(env.PARENT_APP_URL) : '';
+  return fromEnv && isValidParentAppUrl(fromEnv) ? fromEnv : '';
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -351,6 +462,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         name TEXT NOT NULL,
         parent_code_hash TEXT,
         parent_code_salt TEXT,
+        qr_token_hash TEXT,
+        qr_token_enc TEXT,
         code_version INTEGER DEFAULT 1,
         parent_enabled INTEGER DEFAULT 1,
         failed_attempts INTEGER DEFAULT 0,
@@ -382,6 +495,13 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         ip TEXT PRIMARY KEY,
         failed_attempts INTEGER DEFAULT 0,
         lock_until INTEGER,
+        updated_at INTEGER
+      )`,
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT,
         updated_at INTEGER
       )`,
     ),
@@ -605,8 +725,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
       db
         .prepare(
-          `SELECT id, name, parent_code_hash, parent_code_salt, code_version,
-                  parent_enabled, failed_attempts, lock_until, created_at
+          `SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+                  code_version, parent_enabled, failed_attempts, lock_until, created_at
            FROM students
            ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
         )
@@ -640,6 +760,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const students = (studentsRes.results ?? []).map((row) => {
       const hasParentCode = Boolean(row.parent_code_hash && row.parent_code_salt);
+      const hasQrToken = Boolean(row.qr_token_hash && row.qr_token_enc);
       const createdAtMs = Number(row.created_at ?? now);
       return {
         id: String(row.id),
@@ -647,6 +768,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         name: row.name,
         isSample: false,
         hasParentCode,
+        hasQrToken,
         parentEnabled: row.parent_enabled === null || row.parent_enabled === undefined
           ? true
           : Number(row.parent_enabled) !== 0,
@@ -689,8 +811,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const existingRes = await db
       .prepare(
-        `SELECT id, name, parent_code_hash, parent_code_salt, code_version,
-                parent_enabled, failed_attempts, lock_until, created_at
+        `SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+                code_version, parent_enabled, failed_attempts, lock_until, created_at
          FROM students`,
       )
       .all<StudentRow>();
@@ -782,15 +904,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         db
           .prepare(
             `INSERT INTO students (
-               id, name, parent_code_hash, parent_code_salt,
+               id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
                code_version, parent_enabled, failed_attempts, lock_until, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .bind(
             s.id,
             s.name,
             s.creds?.parent_code_hash ?? null,
             s.creds?.parent_code_salt ?? null,
+            s.creds?.qr_token_hash ?? null,
+            s.creds?.qr_token_enc ?? null,
             s.creds?.code_version ?? 1,
             s.creds?.parent_enabled ?? 1,
             s.creds?.failed_attempts ?? 0,
@@ -825,8 +949,73 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true });
   }
 
-  // POST /api/students/parent-codes/batch
+  // GET /api/settings/parent-url (reads strictly from PARENT_APP_URL env var)
+  if (path === '/api/settings/parent-url' && method === 'GET') {
+    const parentAppUrl = resolveParentAppUrl(env);
+    return jsonResponse({ ok: true, parentAppUrl });
+  }
+
+  // GET /api/students/qr-codes/batch (decrypt existing QR tokens, lazily initialize missing ones without resetting codes)
+  if (path === '/api/students/qr-codes/batch' && method === 'GET') {
+    const parentAppUrl = resolveParentAppUrl(env);
+    const rowsRes = await db
+      .prepare(
+        `SELECT id, name, parent_code_salt, qr_token_hash, qr_token_enc
+         FROM students
+         ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
+      )
+      .all<Pick<StudentRow, 'id' | 'name' | 'parent_code_salt' | 'qr_token_hash' | 'qr_token_enc'>>();
+
+    const rows = rowsRes.results ?? [];
+    const items: Array<{ studentId: string; name: string; qrUrl: string }> = [];
+    const decryptFailedStudents: Array<{ studentId: string; name: string }> = [];
+    const initStatements: D1PreparedStatement[] = [];
+
+    for (const row of rows) {
+      let qrToken: string | null = null;
+      if (row.qr_token_enc) {
+        qrToken = await decryptQrToken(row.qr_token_enc, env);
+        if (!qrToken) {
+          decryptFailedStudents.push({ studentId: String(row.id), name: row.name });
+          continue;
+        }
+      } else {
+        const salt = row.parent_code_salt?.trim() || generateParentCodeSalt();
+        qrToken = generateQrToken();
+        const qrHash = await hashQrToken(salt, qrToken);
+        const qrEnc = await encryptQrToken(qrToken, env);
+        initStatements.push(
+          db
+            .prepare(
+              `UPDATE students
+               SET parent_code_salt = COALESCE(NULLIF(parent_code_salt, ''), ?),
+                   qr_token_hash = ?,
+                   qr_token_enc = ?
+               WHERE id = ?`,
+            )
+            .bind(salt, qrHash, qrEnc, row.id),
+        );
+      }
+
+      if (qrToken) {
+        items.push({
+          studentId: String(row.id),
+          name: row.name,
+          qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, row.id, qrToken) : '',
+        });
+      }
+    }
+
+    if (initStatements.length > 0) {
+      await db.batch(initStatements);
+    }
+
+    return jsonResponse({ ok: true, parentAppUrl, items, decryptFailedStudents });
+  }
+
+  // POST /api/students/parent-codes/batch (also generates qr_token_hash & qr_token_enc)
   if (path === '/api/students/parent-codes/batch' && method === 'POST') {
+    const parentAppUrl = resolveParentAppUrl(env);
     const unsetRes = await db
       .prepare(
         `SELECT id, name, code_version
@@ -848,12 +1037,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       name: string;
       code: string;
       codeVersion: number;
+      qrUrl?: string;
     }> = [];
 
     for (const row of targets) {
       const code = generateParentCode();
       const salt = generateParentCodeSalt();
       const hash = await hashParentCode(salt, code);
+      const qrToken = generateQrToken();
+      const qrHash = await hashQrToken(salt, qrToken);
+      const qrEnc = await encryptQrToken(qrToken, env);
       const nextVersion = Number(row.code_version ?? 0) + 1;
 
       statements.push(
@@ -862,19 +1055,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             `UPDATE students
              SET parent_code_hash = ?,
                  parent_code_salt = ?,
+                 qr_token_hash = ?,
+                 qr_token_enc = ?,
                  code_version = COALESCE(code_version, 0) + 1,
                  failed_attempts = 0,
                  lock_until = NULL,
                  parent_enabled = 1
              WHERE id = ?`,
           )
-          .bind(hash, salt, row.id),
+          .bind(hash, salt, qrHash, qrEnc, row.id),
       );
       items.push({
         studentId: String(row.id),
         name: row.name,
         code,
         codeVersion: nextVersion,
+        qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, row.id, qrToken) : undefined,
       });
     }
 
@@ -942,7 +1138,87 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     );
   }
 
-  // POST /api/students/:id/parent-code (single generate / reset)
+  // GET /api/students/:id/qr-code (decrypt without invalidating existing code or QR)
+  const studentQrMatch = path.match(/^\/api\/students\/(\d{1,18})\/qr-code$/);
+  if (studentQrMatch && method === 'GET') {
+    const studentId = parsePositiveIntId(studentQrMatch[1]);
+    if (studentId === null) {
+      return jsonResponse({ error: '无效的学生 ID' }, 400);
+    }
+
+    const existing = await db
+      .prepare(
+        `SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+                code_version, parent_enabled
+         FROM students WHERE id = ?`,
+      )
+      .bind(studentId)
+      .first<Pick<
+        StudentRow,
+        | 'id'
+        | 'name'
+        | 'parent_code_hash'
+        | 'parent_code_salt'
+        | 'qr_token_hash'
+        | 'qr_token_enc'
+        | 'code_version'
+        | 'parent_enabled'
+      >>();
+
+    if (!existing) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+
+    const parentAppUrl = resolveParentAppUrl(env);
+    let qrToken: string | null = null;
+
+    if (existing.qr_token_enc) {
+      qrToken = await decryptQrToken(existing.qr_token_enc, env);
+      if (!qrToken) {
+        return jsonResponse({
+          ok: false,
+          studentId: String(studentId),
+          name: existing.name,
+          parentAppUrl,
+          decryptFailed: true,
+          error: '历史二维码凭据无法解密（可能已修改登录密码），请点击「重置凭据」生成新二维码。',
+        });
+      }
+    } else {
+      // Lazily initialize QR token while preserving existing parent_code_salt, parent_code_hash & code_version
+      const salt = existing.parent_code_salt?.trim() || generateParentCodeSalt();
+      qrToken = generateQrToken();
+      const qrHash = await hashQrToken(salt, qrToken);
+      const qrEnc = await encryptQrToken(qrToken, env);
+      await db
+        .prepare(
+          `UPDATE students
+           SET parent_code_salt = COALESCE(NULLIF(parent_code_salt, ''), ?),
+               qr_token_hash = ?,
+               qr_token_enc = ?
+           WHERE id = ?`,
+        )
+        .bind(salt, qrHash, qrEnc, studentId)
+        .run();
+    }
+
+    return jsonResponse({
+      ok: true,
+      studentId: String(studentId),
+      name: existing.name,
+      qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, studentId, qrToken) : '',
+      parentAppUrl,
+      hasParentCode: Boolean(existing.parent_code_hash && existing.parent_code_salt),
+      parentEnabled:
+        existing.parent_enabled === null || existing.parent_enabled === undefined
+          ? true
+          : Number(existing.parent_enabled) !== 0,
+      codeVersion: Number(existing.code_version ?? 1),
+      decryptFailed: false,
+    });
+  }
+
+  // POST /api/students/:id/parent-code (unified generate / reset BOTH access code and QR token)
   const parentCodeMatch = path.match(/^\/api\/students\/(\d{1,18})\/parent-code$/);
   if (parentCodeMatch && method === 'POST') {
     const studentId = parsePositiveIntId(parentCodeMatch[1]);
@@ -962,20 +1238,26 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const code = generateParentCode();
     const salt = generateParentCodeSalt();
     const hash = await hashParentCode(salt, code);
+    const qrToken = generateQrToken();
+    const qrHash = await hashQrToken(salt, qrToken);
+    const qrEnc = await encryptQrToken(qrToken, env);
     const nextVersion = Number(existing.code_version ?? 0) + 1;
+    const parentAppUrl = resolveParentAppUrl(env);
 
     await db
       .prepare(
         `UPDATE students
          SET parent_code_hash = ?,
              parent_code_salt = ?,
+             qr_token_hash = ?,
+             qr_token_enc = ?,
              code_version = COALESCE(code_version, 0) + 1,
              failed_attempts = 0,
              lock_until = NULL,
              parent_enabled = 1
          WHERE id = ?`,
       )
-      .bind(hash, salt, studentId)
+      .bind(hash, salt, qrHash, qrEnc, studentId)
       .run();
 
     return jsonResponse({
@@ -983,8 +1265,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       studentId: String(studentId),
       name: existing.name,
       code,
+      qrUrl: parentAppUrl ? buildParentQrUrl(parentAppUrl, studentId, qrToken) : undefined,
+      parentAppUrl,
       codeVersion: nextVersion,
       hasParentCode: true,
+      hasQrToken: true,
       parentEnabled: true,
     });
   }

@@ -192,8 +192,11 @@ export async function generateParentCodeApi(studentId: string): Promise<{
   studentId: string;
   name: string;
   code: string;
+  qrUrl?: string;
+  parentAppUrl?: string;
   codeVersion: number;
   hasParentCode: boolean;
+  hasQrToken?: boolean;
   parentEnabled: boolean;
 }> {
   return apiRequest(`/api/students/${encodeURIComponent(studentId)}/parent-code`, {
@@ -207,6 +210,7 @@ export async function batchGenerateParentCodesApi(): Promise<{
     name: string;
     code: string;
     codeVersion: number;
+    qrUrl?: string;
   }>;
 }> {
   return apiRequest('/api/students/parent-codes/batch', {
@@ -223,4 +227,37 @@ export async function toggleParentAccessApi(
     body: JSON.stringify({ enabled }),
   });
 }
+
+export async function fetchStudentQrCodeApi(studentId: string): Promise<{
+  ok: boolean;
+  studentId: string;
+  name: string;
+  qrUrl?: string;
+  parentAppUrl: string;
+  hasParentCode?: boolean;
+  parentEnabled?: boolean;
+  codeVersion?: number;
+  decryptFailed?: boolean;
+  error?: string;
+}> {
+  return apiRequest(`/api/students/${encodeURIComponent(studentId)}/qr-code`, {
+    method: 'GET',
+  });
+}
+
+export async function fetchBatchQrCodesApi(): Promise<{
+  ok: boolean;
+  parentAppUrl: string;
+  items: Array<{ studentId: string; name: string; qrUrl: string }>;
+  decryptFailedStudents: Array<{ studentId: string; name: string }>;
+}> {
+  return apiRequest('/api/students/qr-codes/batch', {
+    method: 'GET',
+  });
+}
+
+export async function fetchParentAppUrlApi(): Promise<{ ok: boolean; parentAppUrl: string }> {
+  return apiRequest('/api/settings/parent-url', { method: 'GET' });
+}
+
 

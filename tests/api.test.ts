@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSessionToken,
+  decryptQrToken,
+  encryptQrToken,
   hashParentCode,
+  hashQrToken,
   onRequest,
   verifySessionToken,
   type D1Database,
@@ -16,6 +19,8 @@ interface StudentRecord {
   name: string;
   parent_code_hash: string | null;
   parent_code_salt: string | null;
+  qr_token_hash: string | null;
+  qr_token_enc: string | null;
   code_version: number | null;
   parent_enabled: number | null;
   failed_attempts: number | null;
@@ -46,11 +51,18 @@ interface LoginAttemptRecord {
   updated_at: number;
 }
 
+interface AppSettingRecord {
+  key: string;
+  value: string | null;
+  updated_at: number;
+}
+
 interface MemoryTables {
   students: StudentRecord[];
   quizzes: QuizRecord[];
   scores: ScoreRecord[];
   login_attempts: LoginAttemptRecord[];
+  app_settings: AppSettingRecord[];
 }
 
 function createMockD1(options?: {
@@ -71,6 +83,8 @@ function createMockD1(options?: {
       'name',
       'parent_code_hash',
       'parent_code_salt',
+      'qr_token_hash',
+      'qr_token_enc',
       'code_version',
       'parent_enabled',
       'failed_attempts',
@@ -83,6 +97,7 @@ function createMockD1(options?: {
     quizzes: [],
     scores: [],
     login_attempts: [],
+    app_settings: [],
   };
   let nextStudentId =
     tables.students.reduce((max, s) => Math.max(max, s.id), 0) + 1;
@@ -142,8 +157,28 @@ function createMockD1(options?: {
         return { success: true, results: [] };
       }
 
+      // app_settings
+      if (normalized === 'SELECT value FROM app_settings WHERE key = ?') {
+        const found = tables.app_settings.find((r) => r.key === params[0]);
+        return { success: true, results: found ? [{ value: found.value }] : [] };
+      }
+
+      if (normalized.startsWith('INSERT INTO app_settings')) {
+        const [key, value, updatedAt] = params as [string, string, number];
+        const idx = tables.app_settings.findIndex((r) => r.key === key);
+        const row: AppSettingRecord = { key, value, updated_at: updatedAt };
+        if (idx >= 0) tables.app_settings[idx] = row;
+        else tables.app_settings.push(row);
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM app_settings WHERE key = ?') {
+        tables.app_settings = tables.app_settings.filter((r) => r.key !== params[0]);
+        return { success: true, results: [] };
+      }
+
       // students SELECTs
-      if (normalized.startsWith('SELECT id, name, parent_code_hash, parent_code_salt, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students')) {
+      if (normalized.startsWith('SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students')) {
         return {
           success: true,
           results: [...tables.students]
@@ -152,6 +187,45 @@ function createMockD1(options?: {
               return cmp !== 0 ? cmp : a.id - b.id;
             })
             .map((s) => ({ ...s })),
+        };
+      }
+
+      if (normalized.startsWith('SELECT id, name, parent_code_salt, qr_token_hash, qr_token_enc FROM students')) {
+        return {
+          success: true,
+          results: [...tables.students]
+            .sort((a, b) => {
+              const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return cmp !== 0 ? cmp : a.id - b.id;
+            })
+            .map((s) => ({
+              id: s.id,
+              name: s.name,
+              parent_code_salt: s.parent_code_salt,
+              qr_token_hash: s.qr_token_hash,
+              qr_token_enc: s.qr_token_enc,
+            })),
+        };
+      }
+
+      if (normalized.startsWith('SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled FROM students WHERE id = ?')) {
+        const found = tables.students.find((s) => s.id === Number(params[0]));
+        return {
+          success: true,
+          results: found
+            ? [
+                {
+                  id: found.id,
+                  name: found.name,
+                  parent_code_hash: found.parent_code_hash,
+                  parent_code_salt: found.parent_code_salt,
+                  qr_token_hash: found.qr_token_hash,
+                  qr_token_enc: found.qr_token_enc,
+                  code_version: found.code_version,
+                  parent_enabled: found.parent_enabled,
+                },
+              ]
+            : [],
         };
       }
 
@@ -217,6 +291,8 @@ function createMockD1(options?: {
           name,
           parent_code_hash: null,
           parent_code_salt: null,
+          qr_token_hash: null,
+          qr_token_enc: null,
           code_version: 1,
           parent_enabled: 1,
           failed_attempts: 0,
@@ -226,12 +302,14 @@ function createMockD1(options?: {
         return { success: true, results: [], meta: { last_row_id: id } };
       }
 
-      if (normalized.startsWith('INSERT INTO students ( id, name, parent_code_hash, parent_code_salt, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
+      if (normalized.startsWith('INSERT INTO students ( id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
         const [
           id,
           name,
           hash,
           salt,
+          qrHash,
+          qrEnc,
           codeVersion,
           parentEnabled,
           failedAttempts,
@@ -240,6 +318,8 @@ function createMockD1(options?: {
         ] = params as [
           number,
           string,
+          string | null,
+          string | null,
           string | null,
           string | null,
           number,
@@ -253,6 +333,8 @@ function createMockD1(options?: {
           name,
           parent_code_hash: hash,
           parent_code_salt: salt,
+          qr_token_hash: qrHash,
+          qr_token_enc: qrEnc,
           code_version: codeVersion,
           parent_enabled: parentEnabled,
           failed_attempts: failedAttempts,
@@ -264,15 +346,28 @@ function createMockD1(options?: {
       }
 
       if (normalized.startsWith('UPDATE students SET parent_code_hash = ?')) {
-        const [hash, salt, id] = params as [string, string, number];
+        const [hash, salt, qrHash, qrEnc, id] = params as [string, string, string, string, number];
         const row = tables.students.find((s) => s.id === Number(id));
         if (row) {
           row.parent_code_hash = hash;
           row.parent_code_salt = salt;
+          row.qr_token_hash = qrHash;
+          row.qr_token_enc = qrEnc;
           row.code_version = Number(row.code_version ?? 0) + 1;
           row.failed_attempts = 0;
           row.lock_until = null;
           row.parent_enabled = 1;
+        }
+        return { success: true, results: [] };
+      }
+
+      if (normalized.startsWith('UPDATE students SET parent_code_salt = COALESCE')) {
+        const [salt, qrHash, qrEnc, id] = params as [string, string, string, number];
+        const row = tables.students.find((s) => s.id === Number(id));
+        if (row) {
+          if (!row.parent_code_salt) row.parent_code_salt = salt;
+          row.qr_token_hash = qrHash;
+          row.qr_token_enc = qrEnc;
         }
         return { success: true, results: [] };
       }
@@ -462,6 +557,8 @@ test('Shared D1 schema auto-migrates legacy students table without losing rows',
         name: '老数据学生',
         parent_code_hash: null,
         parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
         code_version: null,
         parent_enabled: null,
         failed_attempts: null,
@@ -482,8 +579,8 @@ test('Shared D1 schema auto-migrates legacy students table without losing rows',
 
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store, private');
-  assert.equal(schemaStatements.length, 4);
-  assert.equal(alterStatements.length, 7);
+  assert.equal(schemaStatements.length, 5);
+  assert.equal(alterStatements.length, 9);
   assert.equal(tables.students.length, 1);
   assert.equal(tables.students[0].name, '老数据学生');
 });
@@ -713,12 +810,17 @@ test('API auth rate limiting, Cache-Control, duplicate name checks, parent code 
   };
   assert.equal('parent_code_hash' in gbJson.students[0], false);
   assert.equal('parent_code_salt' in gbJson.students[0], false);
+  assert.equal('qr_token_hash' in gbJson.students[0], false);
+  assert.equal('qr_token_enc' in gbJson.students[0], false);
   assert.equal(gbJson.students[0].hasParentCode, true);
+  assert.equal(gbJson.students[0].hasQrToken, true);
   assert.equal(gbJson.students[0].parentEnabled, false);
   assert.equal(gbJson.quizzes[0].scores[stu1.id], 108);
   assert.equal(gbJson.quizzes[0].scores[stu2.id], undefined);
 
-  // 9. Restore snapshot preserves existing parent credentials in D1
+  // 9. Restore snapshot preserves existing parent & QR credentials in D1
+  const stu1OldQrHash = stu1Db.qr_token_hash;
+  const stu1OldQrEnc = stu1Db.qr_token_enc;
   const restoreRes = await onRequest({
     request: new Request('https://example.pages.dev/api/gradebook/restore', {
       method: 'POST',
@@ -730,7 +832,173 @@ test('API auth rate limiting, Cache-Control, duplicate name checks, parent code 
   assert.equal(restoreRes.status, 200);
   const restoredStu1 = tables.students.find((s) => s.id === Number(stu1.id))!;
   assert.equal(restoredStu1.parent_code_hash, stu1OldHash);
+  assert.equal(restoredStu1.qr_token_hash, stu1OldQrHash);
+  assert.equal(restoredStu1.qr_token_enc, stu1OldQrEnc);
   assert.equal(restoredStu1.code_version, 2);
   assert.equal(restoredStu1.parent_enabled, 0);
 });
+
+test('QR token AES-GCM encryption, parent URL settings, non-mutating view, lazy init, decrypt failure, unified reset, and batch QR', async () => {
+  const { db, tables } = createMockD1({
+    initialStudents: [
+      {
+        id: 1,
+        name: '旧学生无二维码',
+        parent_code_hash: 'legacy-code-hash',
+        parent_code_salt: '0123456789abcdef0123456789abcdef',
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 3,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1000,
+      },
+    ],
+  });
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    COOKIE_SECRET: 'custom-aes-secret-key',
+    PARENT_APP_URL: 'https://parent.example.com///',
+  };
+  const token = await createSessionToken(env);
+  const cookieHeader = { Cookie: `jianji_session=${encodeURIComponent(token)}` };
+
+  // 0. Roundtrip encrypt/decrypt helper sanity check
+  const cipher = await encryptQrToken('sample-token-123', env);
+  assert.equal(await decryptQrToken(cipher, env), 'sample-token-123');
+  assert.equal(
+    await decryptQrToken(cipher, { ...env, COOKIE_SECRET: 'rotated-secret' }),
+    null,
+  );
+
+  // 1. GET /api/settings/parent-url normalizes env PARENT_APP_URL
+  const getUrlRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/settings/parent-url', {
+      headers: cookieHeader,
+    }),
+    env,
+  });
+  assert.equal(getUrlRes.status, 200);
+  assert.deepEqual(await getUrlRes.json(), {
+    ok: true,
+    parentAppUrl: 'https://parent.example.com',
+  });
+
+  // 2. PUT /api/settings/parent-url is disabled since URL comes strictly from env var
+  const putUrlRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/settings/parent-url', {
+      method: 'PUT',
+      headers: { ...cookieHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentAppUrl: 'https://class.parent.org///' }),
+    }),
+    env,
+  });
+  assert.equal(putUrlRes.status, 404);
+
+  // 3. Invalid env PARENT_APP_URL resolves cleanly to empty string
+  const badEnvUrlRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/settings/parent-url', {
+      headers: cookieHeader,
+    }),
+    env: { ...env, PARENT_APP_URL: 'javascript:alert(1)' },
+  });
+  assert.equal(badEnvUrlRes.status, 200);
+  assert.deepEqual(await badEnvUrlRes.json(), {
+    ok: true,
+    parentAppUrl: '',
+  });
+
+  // 4. GET /api/students/1/qr-code lazily initializes qr_token_* without altering legacy code hash or version
+  const view1Res = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/1/qr-code', {
+      headers: cookieHeader,
+    }),
+    env,
+  });
+  assert.equal(view1Res.status, 200);
+  assert.equal(view1Res.headers.get('cache-control'), 'no-store, private');
+  const view1Json = (await view1Res.json()) as {
+    ok: boolean;
+    qrUrl: string;
+    decryptFailed: boolean;
+    codeVersion: number;
+  };
+  assert.equal(view1Json.ok, true);
+  assert.equal(view1Json.decryptFailed, false);
+  assert.equal(view1Json.codeVersion, 3);
+  assert.ok(view1Json.qrUrl.startsWith('https://parent.example.com/?sid=1&qt='));
+
+  const stu1 = tables.students[0];
+  assert.equal(stu1.parent_code_hash, 'legacy-code-hash');
+  assert.equal(stu1.code_version, 3);
+  const qt1 = new URL(view1Json.qrUrl).searchParams.get('qt')!;
+  assert.match(qt1, /^[A-Za-z0-9_-]{32}$/);
+  assert.equal(stu1.qr_token_hash, await hashQrToken(stu1.parent_code_salt!, qt1));
+
+  // 5. Viewing again returns the EXACT same QR URL and never mutates code/hash/version
+  const view2Res = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/1/qr-code', {
+      headers: cookieHeader,
+    }),
+    env,
+  });
+  const view2Json = (await view2Res.json()) as { qrUrl: string };
+  assert.equal(view2Json.qrUrl, view1Json.qrUrl);
+  assert.equal(stu1.code_version, 3);
+
+  // 6. Secret rotation causes graceful decryptFailed response instead of 500
+  const rotatedEnv: Env = { ...env, COOKIE_SECRET: 'new-rotated-secret' };
+  const rotatedToken = await createSessionToken(rotatedEnv);
+  const failDecryptRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/1/qr-code', {
+      headers: { Cookie: `jianji_session=${encodeURIComponent(rotatedToken)}` },
+    }),
+    env: rotatedEnv,
+  });
+  assert.equal(failDecryptRes.status, 200);
+  const failDecryptJson = (await failDecryptRes.json()) as {
+    ok: boolean;
+    decryptFailed: boolean;
+  };
+  assert.equal(failDecryptJson.ok, false);
+  assert.equal(failDecryptJson.decryptFailed, true);
+
+  // 7. Batch QR includes decryptFailedStudents cleanly
+  const batchFailRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/qr-codes/batch', {
+      headers: { Cookie: `jianji_session=${encodeURIComponent(rotatedToken)}` },
+    }),
+    env: rotatedEnv,
+  });
+  const batchFailJson = (await batchFailRes.json()) as {
+    items: unknown[];
+    decryptFailedStudents: Array<{ studentId: string; name: string }>;
+  };
+  assert.equal(batchFailJson.items.length, 0);
+  assert.equal(batchFailJson.decryptFailedStudents.length, 1);
+  assert.equal(batchFailJson.decryptFailedStudents[0].name, '旧学生无二维码');
+
+  // 8. Unified reset rotates BOTH 8-digit code and QR token and increments code_version
+  const resetRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students/1/parent-code', {
+      method: 'POST',
+      headers: { Cookie: `jianji_session=${encodeURIComponent(rotatedToken)}` },
+    }),
+    env: rotatedEnv,
+  });
+  assert.equal(resetRes.status, 200);
+  const resetJson = (await resetRes.json()) as {
+    code: string;
+    qrUrl: string;
+    codeVersion: number;
+  };
+  assert.equal(resetJson.codeVersion, 4);
+  assert.notEqual(resetJson.qrUrl, view1Json.qrUrl);
+  const newQt = new URL(resetJson.qrUrl).searchParams.get('qt')!;
+  assert.equal(stu1.qr_token_hash, await hashQrToken(stu1.parent_code_salt!, newQt));
+  assert.equal(stu1.parent_code_hash, await hashParentCode(stu1.parent_code_salt!, resetJson.code));
+});
+
 

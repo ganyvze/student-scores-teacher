@@ -5,6 +5,8 @@ import {
   Download,
   KeyRound,
   Pencil,
+  Printer,
+  QrCode,
   RotateCcw,
   ShieldCheck,
   ShieldOff,
@@ -33,6 +35,10 @@ interface StudentManagerModalProps {
   onGenerateParentCode: (studentId: string) => Promise<GeneratedParentCodeItem | null>;
   onBatchGenerateParentCodes: () => Promise<GeneratedParentCodeItem[]>;
   onToggleParentAccess: (studentId: string, enabled: boolean) => Promise<void>;
+  onViewQrCode: (studentId: string) => void;
+  onOpenBatchPrintQr: () => void;
+  externalOneTimeItem?: GeneratedParentCodeItem | null;
+  onClearExternalOneTimeItem?: () => void;
 }
 
 interface OneTimeResultState {
@@ -83,6 +89,10 @@ export function StudentManagerModal({
   onGenerateParentCode,
   onBatchGenerateParentCodes,
   onToggleParentAccess,
+  onViewQrCode,
+  onOpenBatchPrintQr,
+  externalOneTimeItem = null,
+  onClearExternalOneTimeItem,
 }: StudentManagerModalProps) {
   const [singleName, setSingleName] = useState('');
   const [batchText, setBatchText] = useState('');
@@ -125,6 +135,13 @@ export function StudentManagerModal({
       setFeedback(null);
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!externalOneTimeItem) return;
+    setCopiedKey(null);
+    setOneTimeResult({ mode: 'single', items: [externalOneTimeItem] });
+    onClearExternalOneTimeItem?.();
+  }, [externalOneTimeItem, onClearExternalOneTimeItem]);
 
   if (!isOpen) return null;
 
@@ -347,7 +364,7 @@ export function StudentManagerModal({
         aria-modal="true"
         aria-labelledby="student-manager-title"
       >
-        <div className="w-full max-w-2xl bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl flex flex-col max-h-[88vh]">
+        <div className="w-full max-w-3xl bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl flex flex-col max-h-[88vh]">
           <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border-default)]">
             <div>
               <h2
@@ -487,16 +504,27 @@ export function StudentManagerModal({
                   已录入学生（{students.length}）
                 </h3>
                 {students.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={submitting || unsetCount === 0}
-                    onClick={() => void handleBatchGenerate()}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[var(--accent-text)] bg-[var(--accent-soft)] hover:opacity-85 disabled:opacity-45 rounded-lg transition-opacity whitespace-nowrap shrink-0"
-                  >
-                    <KeyRound className="w-3.5 h-3.5" />
-                    为所有未设置访问码的学生批量生成
-                    {unsetCount > 0 && <span className="tabular-nums">（{unsetCount}）</span>}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={onOpenBatchPrintQr}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Printer className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                      批量打印全班二维码
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting || unsetCount === 0}
+                      onClick={() => void handleBatchGenerate()}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[var(--accent-text)] bg-[var(--accent-soft)] hover:opacity-85 disabled:opacity-45 rounded-lg transition-opacity whitespace-nowrap shrink-0"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      批量生成访问码
+                      {unsetCount > 0 && <span className="tabular-nums">（{unsetCount}）</span>}
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -629,7 +657,7 @@ export function StudentManagerModal({
                                 disabled={submitting}
                                 className="px-2.5 py-1 text-xs font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-md transition-colors whitespace-nowrap"
                               >
-                                {isBusy ? '生成中...' : '确认重置'}
+                                {isBusy ? '重置中...' : '确认重置凭据'}
                               </button>
                               <button
                                 type="button"
@@ -641,6 +669,16 @@ export function StudentManagerModal({
                             </div>
                           ) : (
                             <>
+                              <button
+                                type="button"
+                                disabled={submitting}
+                                onClick={() => onViewQrCode(student.id)}
+                                aria-label={`查看 ${student.name} 的二维码`}
+                                className="inline-flex items-center gap-1 h-7 px-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-md transition-colors whitespace-nowrap"
+                              >
+                                <QrCode className="w-3 h-3 text-[var(--text-muted)]" />
+                                查看二维码
+                              </button>
                               {status === 'unset' ? (
                                 <button
                                   type="button"
@@ -689,11 +727,12 @@ export function StudentManagerModal({
                                       setConfirmDeleteId(null);
                                       setEditingId(null);
                                     }}
-                                    aria-label={`重置 ${student.name} 的访问码`}
+                                    title="重置凭据（访问码 + 二维码）"
+                                    aria-label={`重置 ${student.name} 的凭据（访问码 + 二维码）`}
                                     className="inline-flex items-center gap-1 h-7 px-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-md transition-colors whitespace-nowrap"
                                   >
                                     <RotateCcw className="w-3 h-3 text-[var(--text-muted)]" />
-                                    重置
+                                    重置凭据
                                   </button>
                                 </>
                               )}
@@ -777,7 +816,7 @@ export function StudentManagerModal({
                   color: 'var(--danger-text)',
                 }}
               >
-                访问码仅在此刻明文展示一次，关闭窗口后将无法再次查看。如需更改，只能重置生成新访问码。
+                访问码仅在此刻明文展示一次，关闭窗口后将无法再次查看（旧访问码、旧二维码与家长端登录状态已同步失效）。登录二维码可随时点击「查看二维码」重新查看或下载。
               </p>
 
               {oneTimeResult.mode === 'single' ? (

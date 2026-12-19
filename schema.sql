@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS students (
   name TEXT NOT NULL,
   parent_code_hash TEXT,
   parent_code_salt TEXT,
+  qr_token_hash TEXT,
+  qr_token_enc TEXT,
   code_version INTEGER DEFAULT 1,
   parent_enabled INTEGER DEFAULT 1,
   failed_attempts INTEGER DEFAULT 0,
@@ -36,5 +38,11 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   ip TEXT PRIMARY KEY,
   failed_attempts INTEGER DEFAULT 0,
   lock_until INTEGER,
+  updated_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT,
   updated_at INTEGER
 );

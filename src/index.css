@@ -261,3 +261,40 @@
 *::-webkit-scrollbar {
   display: none;
 }
+
+@page {
+  size: A4;
+  margin: 12mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  body.printing-qr-sheet #app-shell {
+    display: none !important;
+  }
+
+  body.printing-qr-sheet .qr-print-root {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    background: #FFFFFF !important;
+    overflow: visible !important;
+    height: auto !important;
+    padding: 0 !important;
+  }
+
+  body.printing-qr-sheet .qr-print-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+
