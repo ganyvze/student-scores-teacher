@@ -148,7 +148,6 @@ export function StudentManagerModal({
   const existingNames = students.map((s) => s.name.trim());
   const batchPreview = parseStudentNamesBatch(batchText, existingNames);
   const unsetCount = students.filter((s) => getParentAccessStatus(s) === 'unset').length;
-  const enabledCount = students.filter((s) => getParentAccessStatus(s) === 'enabled').length;
 
   function markCopied(key: string) {
     setCopiedKey(key);
@@ -373,9 +372,6 @@ export function StudentManagerModal({
               >
                 管理学生名单
               </h2>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                当前共 {students.length} 名学生 · 已启用家长访问 {enabledCount} 人
-              </p>
             </div>
             <button
               type="button"

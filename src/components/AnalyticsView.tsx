@@ -812,11 +812,11 @@ export function AnalyticsView({
 
       {/* Per-Quiz Breakdown Table */}
       {(isClassScope ? classSeries.length > 0 : studentChartSeries.length > 0) && (
-        <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden">
+        <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden min-w-0">
           <div className="px-5 py-3.5 border-b border-[var(--border-default)]">
             <h3 className="text-sm font-semibold text-[var(--text-primary)]">小测记录</h3>
           </div>
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto table-scrollbar">
             {isClassScope ? (
               <table className="w-full text-sm">
                 <thead className="bg-[var(--bg-hover)] border-b border-[var(--border-default)] text-xs text-[var(--text-muted)]">

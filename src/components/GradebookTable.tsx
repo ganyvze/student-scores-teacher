@@ -218,7 +218,7 @@ export function GradebookTable({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
       {/* Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="relative">
@@ -263,12 +263,16 @@ export function GradebookTable({
       </div>
 
       {/* Matrix Table */}
-      <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-sm">
+      <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden min-w-0">
+        <div
+          className="overflow-auto max-h-[calc(100vh-220px)] min-h-[200px] table-scrollbar w-full"
+          tabIndex={0}
+          aria-label="成绩总表滚动区域"
+        >
+          <table className="w-max min-w-full border-separate border-spacing-0 text-sm">
             <thead>
-              <tr className="bg-[var(--bg-hover)] border-b border-[var(--border-default)]">
-                <th className="sticky left-0 z-20 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-4 py-3 border-r border-[var(--border-default)] min-w-[116px]">
+              <tr className="bg-[var(--bg-hover)]">
+                <th className="sticky top-0 left-0 z-30 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-4 py-3 border-b border-r border-[var(--border-default)] min-w-[116px] whitespace-nowrap">
                   学生姓名
                 </th>
                 {quizzes.map((quiz) => {
@@ -277,7 +281,7 @@ export function GradebookTable({
                   return (
                     <th
                       key={quiz.id}
-                      className="text-right font-medium px-3.5 py-3 border-r border-[var(--border-subtle)] min-w-[144px] align-top"
+                      className="sticky top-0 z-20 bg-[var(--bg-hover)] text-right font-medium px-3.5 py-3 border-b border-r border-[var(--border-subtle)] min-w-[148px] align-top"
                     >
                       <div className="space-y-0.5">
                         <div className="flex items-center justify-between gap-1.5">
@@ -353,13 +357,13 @@ export function GradebookTable({
                     </th>
                   );
                 })}
-                <th className="text-right font-medium text-xs text-[var(--text-secondary)] px-4 py-3 min-w-[104px] bg-[var(--bg-hover)] border-l border-[var(--border-default)]">
+                <th className="sticky top-0 right-0 z-30 text-right font-medium text-xs text-[var(--text-secondary)] px-4 py-3 min-w-[104px] bg-[var(--bg-hover)] border-b border-l border-[var(--border-default)] whitespace-nowrap">
                   历史平均分
                 </th>
               </tr>
             </thead>
 
-            <tbody className="divide-y divide-[var(--border-subtle)]">
+            <tbody>
               {filteredStudents.length === 0 ? (
                 <tr>
                   <td
@@ -379,7 +383,7 @@ export function GradebookTable({
                       key={student.id}
                       className="group hover:bg-[var(--bg-hover)] transition-colors"
                     >
-                      <td className="sticky left-0 z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-r border-[var(--border-default)] transition-colors">
+                      <td className="sticky left-0 z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-b border-r border-[var(--border-default)] transition-colors whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => onSelectStudentAnalytics(student.id)}
@@ -400,7 +404,7 @@ export function GradebookTable({
                         return (
                           <td
                             key={quiz.id}
-                            className="px-2 py-1.5 text-right border-r border-[var(--border-subtle)] font-mono-num"
+                            className="px-2 py-1.5 text-right border-b border-r border-[var(--border-subtle)] font-mono-num"
                           >
                             {isEditing ? (
                               <div className="flex flex-col items-end">
@@ -461,7 +465,7 @@ export function GradebookTable({
                         );
                       })}
 
-                      <td className="px-4 py-2.5 text-right font-mono-num font-semibold text-[var(--text-primary)] border-l border-[var(--border-default)] bg-[var(--bg-hover)]/60">
+                      <td className="sticky right-0 z-10 px-4 py-2.5 text-right font-mono-num font-semibold text-[var(--text-primary)] border-b border-l border-[var(--border-default)] bg-[var(--bg-hover)] whitespace-nowrap">
                         {avg !== null ? avg : <span className="text-[var(--text-faint)] font-normal">—</span>}
                       </td>
                     </tr>
