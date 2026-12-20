@@ -1,6 +1,7 @@
 import type {
   AiAction,
   AiApplyResponse,
+  AiConversationHistoryItem,
   AiProposalResponse,
   AiThinkingLevel,
   Quiz,
@@ -277,6 +278,7 @@ export async function proposeAiEditsStreamApi(
     prompt: string;
     images: Array<{ mimeType: string; base64Data: string }>;
     thinkingLevel: AiThinkingLevel;
+    history?: AiConversationHistoryItem[];
   },
   callbacks: AiStreamCallbacks = {},
 ): Promise<AiProposalResponse> {

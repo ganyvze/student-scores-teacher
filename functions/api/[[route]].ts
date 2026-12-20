@@ -1531,6 +1531,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       prompt?: unknown;
       images?: unknown;
       thinkingLevel?: unknown;
+      history?: unknown;
     }>(request);
     if (!body) {
       return jsonResponse({ error: '请求体无效' }, 400);
@@ -1540,6 +1541,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
     const thinkingLevel = parseThinkingLevel(body.thinkingLevel);
     const includeReasoning = thinkingLevel !== 'none';
+    const sanitizedHistory = sanitizeAiHistory(body.history);
 
     const parsedImages = sanitizeAiImages(body.images);
     if ('error' in parsedImages) {
@@ -1622,6 +1624,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       '- 不要对同一个正在被删除的学生（delete_student）或测验（delete_quiz）同时生成改名、更新或改分操作。',
       '- 如果照片中部分数字模糊或有疑问，请在 summary 中明确提醒老师核对。',
       '- 如果老师的指令只是提问或无需改动数据，请返回 actions: [] 并在 summary 中回答。',
+      '- 如果附带了历史对话记录，请结合上下文理解老师的连续追问或补充修改，但所有学生 ID、测验 ID 与当前分数一律以最新一条用户消息中的「当前数据库快照」为准。',
       '- 严格比对上下文中的现有学生 ID、小测 ID 和已有成绩，避免重复建表或覆盖未提及的记录。',
     ].join('\n');
 
@@ -1653,6 +1656,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       stream: true,
       messages: [
         { role: 'system', content: systemInstructionText },
+        ...sanitizedHistory,
         { role: 'user', content: userContentParts },
       ],
       reasoning: { effort: thinkingLevel },
@@ -2432,11 +2436,48 @@ const AI_MAX_IMAGES = 4;
 const AI_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const AI_MAX_TOTAL_IMAGE_BYTES = 6 * 1024 * 1024;
 const AI_MAX_ACTIONS = 500;
+const AI_MAX_HISTORY_MESSAGES = 20;
+const AI_MAX_HISTORY_ITEM_CHARS = 2000;
+const AI_MAX_HISTORY_TOTAL_CHARS = 16000;
 const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
+
+function sanitizeAiHistory(
+  raw: unknown,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  if (!Array.isArray(raw)) return [];
+  const candidates: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const item of raw.slice(-AI_MAX_HISTORY_MESSAGES)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const role = obj.role;
+    if (role !== 'user' && role !== 'assistant') continue;
+    if (typeof obj.content !== 'string') continue;
+    const content = obj.content.trim().slice(0, AI_MAX_HISTORY_ITEM_CHARS);
+    if (!content) continue;
+    candidates.push({ role, content });
+  }
+
+  // Enforce total character budget keeping the most recent turns
+  const keptReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let totalChars = 0;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const entry = candidates[i];
+    if (totalChars + entry.content.length > AI_MAX_HISTORY_TOTAL_CHARS) {
+      break;
+    }
+    totalChars += entry.content.length;
+    keptReversed.push(entry);
+  }
+  const bounded = keptReversed.reverse();
+  while (bounded.length > 0 && bounded[0].role !== 'user') {
+    bounded.shift();
+  }
+  return bounded;
+}
 
 function parseThinkingLevel(raw: unknown): 'none' | 'low' | 'high' {
   if (typeof raw === 'string') {

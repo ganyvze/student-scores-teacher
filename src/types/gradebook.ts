@@ -240,9 +240,17 @@ export interface AiImageAttachment {
 
 export type AiProposalStatus = 'pending' | 'applied' | 'withdrawn';
 
+export type AiChatMessageKind = 'message' | 'topic_divider';
+
+export interface AiConversationHistoryItem {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export interface AiChatMessage {
   id: string;
   role: 'user' | 'assistant';
+  kind?: AiChatMessageKind;
   text: string;
   images?: Array<{ id: string; name: string; dataUrl: string }>;
   thinkingLevel?: AiThinkingLevel;

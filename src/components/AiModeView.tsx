@@ -17,6 +17,7 @@ import {
   ChevronRight,
   ImagePlus,
   Loader2,
+  MessageSquarePlus,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -34,7 +35,11 @@ import type {
 } from '../types/gradebook';
 import { AI_MAX_IMAGES, compressImageFile } from '../utils/imageCompress';
 import {
+  appendNewTopicDivider,
+  canStartNewTopic,
   deleteTurnFromMessages,
+  extractAiContextHistory,
+  formatAiMessageTime,
   groupMessagesIntoTurns,
   loadAiChatHistory,
   saveAiChatHistory,
@@ -318,6 +323,16 @@ export function AiModeView({
     prevScrollMetricsRef.current = nextMetrics;
   }
 
+  const hasActiveTopicMessages = canStartNewTopic(messages);
+
+  function handleStartNewTopic() {
+    if (submitting || !hasActiveTopicMessages) return;
+    autoScrollInterruptedRef.current = false;
+    setComposerError(null);
+    setApplyError(null);
+    setMessages((prev) => appendNewTopicDivider(prev));
+  }
+
   function handleDeleteTurn(messageIds: string[]) {
     setMessages((prev) => deleteTurnFromMessages(prev, messageIds));
     if (reviewMessageId && messageIds.includes(reviewMessageId)) {
@@ -432,6 +447,7 @@ export function AiModeView({
     const attached = images;
     const requestedLevel = thinkingLevel;
     const allowReasoning = requestedLevel !== 'none';
+    const contextHistory = extractAiContextHistory(messages);
 
     const userMsg: AiChatMessage = {
       id: `user_${Date.now()}`,
@@ -490,6 +506,7 @@ export function AiModeView({
                 base64Data: img.base64Data,
               })),
               thinkingLevel: requestedLevel,
+              history: contextHistory,
             },
             {
               onReasoningDelta: (delta) => {
@@ -701,18 +718,36 @@ export function AiModeView({
         </div>
 
         {messages.length > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              setMessages([]);
-              setApplyError(null);
-              setComposerError(null);
-            }}
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            清空对话
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={submitting || !hasActiveTopicMessages}
+              onClick={handleStartNewTopic}
+              title={
+                hasActiveTopicMessages
+                  ? '保留以上记录，开启一段不带上下文的新对话'
+                  : '当前已是新话题'
+              }
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 disabled:pointer-events-none rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5" />
+              开启新话题
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => {
+                setMessages([]);
+                setApplyError(null);
+                setComposerError(null);
+                setReviewMessageId(null);
+              }}
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 disabled:pointer-events-none rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              清空对话
+            </button>
+          </div>
         )}
       </div>
 
@@ -724,8 +759,21 @@ export function AiModeView({
         data-testid="ai-conversation-scroll"
         className="flex-1 overflow-y-auto table-scrollbar py-5 space-y-6 px-0.5"
       >
-        {groupMessagesIntoTurns(messages).map((turn) => (
-          <div key={turn.id} className="space-y-3">
+        {groupMessagesIntoTurns(messages).map((turn) =>
+          turn.isTopicDivider ? (
+            <div
+              key={turn.id}
+              data-testid="ai-topic-divider"
+              className="flex items-center gap-3 py-1"
+            >
+              <div className="flex-1 h-px bg-[var(--border-subtle)]" />
+              <span className="text-[11px] font-medium text-[var(--text-faint)] whitespace-nowrap">
+                已开启新话题
+              </span>
+              <div className="flex-1 h-px bg-[var(--border-subtle)]" />
+            </div>
+          ) : (
+            <div key={turn.id} className="space-y-3">
             {turn.user && (
               <div className="flex justify-end">
                 <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl rounded-tr-sm px-4 py-2.5 bg-[var(--bg-subtle)] border border-[var(--border-default)] text-sm text-[var(--text-primary)] space-y-2">
@@ -805,9 +853,9 @@ export function AiModeView({
               </div>
             )}
 
-            {/* Per-turn delete button: shown only after AI output completes or errors */}
+            {/* Per-turn delete button & timestamp: shown only after AI output completes or errors */}
             {turn.assistant && (
-              <div className="flex justify-start pt-0.5">
+              <div className="flex items-center justify-start gap-2 pt-0.5">
                 <button
                   type="button"
                   onClick={() => handleDeleteTurn(turn.messageIds)}
@@ -817,10 +865,17 @@ export function AiModeView({
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
+                <span
+                  data-testid="ai-message-time"
+                  className="text-[11px] text-[var(--text-faint)] font-mono-num tabular-nums select-none"
+                >
+                  {formatAiMessageTime(turn.assistant.createdAtMs)}
+                </span>
               </div>
             )}
           </div>
-        ))}
+          ),
+        )}
 
         {submitting && (
           <div className="flex justify-start">
