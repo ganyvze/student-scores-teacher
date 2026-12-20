@@ -1216,7 +1216,7 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
         headers: { ...teacherCookie, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: '帮我更新成绩并录入新测验',
-          thinkingEnabled: true,
+          thinkingLevel: 'high',
           images: [],
         }),
       }),
@@ -1258,7 +1258,7 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
       actions: Array<Record<string, unknown>>;
     };
     assert.equal(proposeJson.ok, true);
-    assert.equal(proposeJson.model, 'google/gemma-4-31b-it:free');
+    assert.equal(proposeJson.model, 'nvidia/nemotron-3.5-super-vl:free');
     assert.equal(proposeJson.reasoning, '先核对学生 ID 和已有分数，再生成受控变更列表。');
     assert.equal(proposeJson.actions.length, 5);
     assert.equal(proposeJson.actions[0].name, '陈明');
@@ -1272,17 +1272,24 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
   assert.equal(capturedUrl, 'https://openrouter.ai/api/v1/chat/completions');
   assert.equal(capturedAuth, 'Bearer test-openrouter-key');
   const parsedCapturedBody = JSON.parse(capturedBodyJson) as Record<string, unknown>;
-  assert.equal(parsedCapturedBody.model, 'google/gemma-4-31b-it:free');
+  assert.equal(parsedCapturedBody.model, 'nvidia/nemotron-3.5-super-vl:free');
   assert.equal(parsedCapturedBody.stream, true);
-  assert.deepEqual(parsedCapturedBody.reasoning, { enabled: true });
+  assert.deepEqual(parsedCapturedBody.reasoning, { effort: 'high' });
 
-  // Verify thinkingEnabled: false sends reasoning: { enabled: false }
+  // Verify thinkingLevel: 'none' sends reasoning: { effort: 'none' } and suppresses reasoning output
   let capturedOffBody = '';
   globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
     capturedOffBody = String(init?.body ?? '{}');
     return new Response(
       JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ summary: '无改动', actions: [] }) } }],
+        choices: [
+          {
+            message: {
+              reasoning: 'hidden',
+              content: `<think>hidden2</think>${JSON.stringify({ summary: '无改动', actions: [] })}`,
+            },
+          },
+        ],
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
@@ -1294,7 +1301,7 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
         headers: { ...teacherCookie, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: '查询总览',
-          thinkingEnabled: false,
+          thinkingLevel: 'none',
           images: [],
         }),
       }),
@@ -1302,7 +1309,9 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
     });
     assert.equal(offRes.status, 200);
     const parsedOff = JSON.parse(capturedOffBody) as Record<string, unknown>;
-    assert.deepEqual(parsedOff.reasoning, { enabled: false });
+    assert.deepEqual(parsedOff.reasoning, { effort: 'none' });
+    const offJson = (await offRes.json()) as Record<string, unknown>;
+    assert.equal('reasoning' in offJson, false);
   } finally {
     globalThis.fetch = originalFetch;
   }

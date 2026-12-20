@@ -130,7 +130,7 @@ export interface ClassChartPoint {
   percentBoxPlot: BoxPlotStats | null;
 }
 
-export type AiThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
+export type AiThinkingLevel = 'none' | 'low' | 'high';
 
 export interface AddStudentAction {
   type: 'add_student';
@@ -228,7 +228,6 @@ export interface AiChatMessage {
   role: 'user' | 'assistant';
   text: string;
   images?: Array<{ id: string; name: string; dataUrl: string }>;
-  thinkingEnabled?: boolean;
   thinkingLevel?: AiThinkingLevel;
   reasoning?: string;
   thinkingDurationSec?: number;

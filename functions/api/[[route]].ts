@@ -1530,7 +1530,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const body = await readJsonBody<{
       prompt?: unknown;
       images?: unknown;
-      thinkingEnabled?: unknown;
+      thinkingLevel?: unknown;
     }>(request);
     if (!body) {
       return jsonResponse({ error: '请求体无效' }, 400);
@@ -1538,7 +1538,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const prompt =
       typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
-    const thinkingEnabled = body.thinkingEnabled === true;
+    const thinkingLevel = parseThinkingLevel(body.thinkingLevel);
+    const includeReasoning = thinkingLevel !== 'none';
 
     const parsedImages = sanitizeAiImages(body.images);
     if ('error' in parsedImages) {
@@ -1651,7 +1652,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         { role: 'system', content: systemInstructionText },
         { role: 'user', content: userContentParts },
       ],
-      reasoning: thinkingEnabled ? { enabled: true } : { enabled: false },
+      reasoning: { effort: thinkingLevel },
     };
 
     const requestOrigin = (() => {
@@ -1720,7 +1721,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           thinkingDurationSec?: number;
         }
       | { ok: false; error: string } => {
-      const cleanedReasoning = reasoningText.trim();
+      const cleanedReasoning = includeReasoning ? reasoningText.trim() : '';
       const parsed = extractJsonObjectFromText(rawContent);
       if (!parsed) {
         if (!rawContent.trim()) {
@@ -1744,7 +1745,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
 
       const durationSec =
-        cleanedReasoning && thinkingDurationMs > 0
+        includeReasoning && cleanedReasoning && thinkingDurationMs > 0
           ? Math.max(1, Math.round(thinkingDurationMs / 1000))
           : undefined;
 
@@ -1814,7 +1815,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         let tagCarry = '';
 
         const emitReasoning = (chunk: string) => {
-          if (!chunk) return;
+          if (!includeReasoning || !chunk) return;
           if (thinkingStartMs === null) {
             thinkingStartMs = Date.now();
           }
@@ -2364,7 +2365,17 @@ const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp'])
 const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const OPENROUTER_MODEL = 'google/gemma-4-31b-it:free';
+const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
+
+function parseThinkingLevel(raw: unknown): 'none' | 'low' | 'high' {
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'none' || lower === 'low' || lower === 'high') {
+      return lower;
+    }
+  }
+  return 'low';
+}
 
 function extractOpenRouterMessageText(content: unknown): string {
   if (typeof content === 'string') return content;

@@ -2,6 +2,7 @@ import type {
   AiAction,
   AiApplyResponse,
   AiProposalResponse,
+  AiThinkingLevel,
   Quiz,
   Student,
 } from '../types/gradebook';
@@ -275,7 +276,7 @@ export async function proposeAiEditsStreamApi(
   input: {
     prompt: string;
     images: Array<{ mimeType: string; base64Data: string }>;
-    thinkingEnabled: boolean;
+    thinkingLevel: AiThinkingLevel;
   },
   callbacks: AiStreamCallbacks = {},
 ): Promise<AiProposalResponse> {

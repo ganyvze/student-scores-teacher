@@ -27,6 +27,7 @@ import type {
   AiApplyResponse,
   AiChatMessage,
   AiImageAttachment,
+  AiThinkingLevel,
   Quiz,
   Student,
 } from '../types/gradebook';
@@ -39,7 +40,7 @@ import {
 } from '../utils/aiChatStorage';
 import { retryUntilSameErrorLimit } from '../utils/aiRetry';
 import { SafeMarkdown } from './SafeMarkdown';
-import { ThinkingToggle } from './ThinkingToggle';
+import { ThinkingSlider } from './ThinkingSlider';
 import { AiActionCard } from './AiActionCard';
 import { AiDiffApprovalView } from './AiDiffApprovalView';
 import { ApiError, proposeAiEditsStreamApi } from '../services/apiClient';
@@ -114,14 +115,18 @@ function ThinkingProcessBlock({
   );
 }
 
-const THINKING_TOGGLE_STORAGE_KEY = 'jianji_ai_thinking_enabled_v1';
+const THINKING_LEVEL_STORAGE_KEY = 'jianji_ai_thinking_level_v1';
 
-function loadThinkingEnabled(): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
+function loadThinkingLevel(): AiThinkingLevel {
+  if (typeof window === 'undefined' || !window.localStorage) return 'low';
   try {
-    return window.localStorage.getItem(THINKING_TOGGLE_STORAGE_KEY) === 'true';
+    const raw = window.localStorage.getItem(THINKING_LEVEL_STORAGE_KEY);
+    if (raw === 'none' || raw === 'low' || raw === 'high') {
+      return raw;
+    }
+    return 'low';
   } catch {
-    return false;
+    return 'low';
   }
 }
 
@@ -136,7 +141,7 @@ export function AiModeView({
   const [messages, setMessages] = useState<AiChatMessage[]>(() => loadAiChatHistory());
   const [prompt, setPrompt] = useState('');
   const [images, setImages] = useState<AiImageAttachment[]>([]);
-  const [thinkingEnabled, setThinkingEnabled] = useState<boolean>(() => loadThinkingEnabled());
+  const [thinkingLevel, setThinkingLevel] = useState<AiThinkingLevel>(() => loadThinkingLevel());
   const [compressing, setCompressing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [liveReasoning, setLiveReasoning] = useState('');
@@ -158,11 +163,11 @@ export function AiModeView({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(THINKING_TOGGLE_STORAGE_KEY, String(thinkingEnabled));
+      window.localStorage.setItem(THINKING_LEVEL_STORAGE_KEY, thinkingLevel);
     } catch {
       // Ignore storage failures
     }
-  }, [thinkingEnabled]);
+  }, [thinkingLevel]);
 
   useEffect(() => {
     if (!submitting || liveThinkingDone || !liveReasoning) return;
@@ -298,6 +303,9 @@ export function AiModeView({
 
     setComposerError(null);
     const attached = images;
+    const requestedLevel = thinkingLevel;
+    const allowReasoning = requestedLevel !== 'none';
+
     const userMsg: AiChatMessage = {
       id: `user_${Date.now()}`,
       role: 'user',
@@ -307,7 +315,7 @@ export function AiModeView({
         name: img.name,
         dataUrl: img.dataUrl,
       })),
-      thinkingEnabled,
+      thinkingLevel: requestedLevel,
       createdAtMs: Date.now(),
     };
 
@@ -354,10 +362,11 @@ export function AiModeView({
                 mimeType: img.mimeType,
                 base64Data: img.base64Data,
               })),
-              thinkingEnabled,
+              thinkingLevel: requestedLevel,
             },
             {
               onReasoningDelta: (delta) => {
+                if (!allowReasoning) return;
                 if (thinkingStartMsRef.current === null) {
                   thinkingStartMsRef.current = Date.now();
                 }
@@ -365,6 +374,7 @@ export function AiModeView({
                 setLiveReasoning(streamReasoningBuf);
               },
               onThinkingDone: (durationMs) => {
+                if (!allowReasoning) return;
                 const sec = Math.max(1, Math.round(durationMs / 1000));
                 serverDurationSec = sec;
                 setLiveThinkingSec(sec);
@@ -394,7 +404,7 @@ export function AiModeView({
         },
       );
 
-      const finalReasoning = (res.reasoning ?? streamReasoningBuf).trim();
+      const finalReasoning = allowReasoning ? (res.reasoning ?? streamReasoningBuf).trim() : '';
       const computedSec =
         finalReasoning
           ? res.thinkingDurationSec ??
@@ -410,7 +420,7 @@ export function AiModeView({
         text: res.summary,
         actions: res.actions,
         proposalStatus: res.actions.length > 0 ? 'pending' : undefined,
-        thinkingEnabled,
+        thinkingLevel: requestedLevel,
         ...(finalReasoning ? { reasoning: finalReasoning, thinkingDurationSec: computedSec } : {}),
         createdAtMs: Date.now(),
       };
@@ -681,7 +691,7 @@ export function AiModeView({
 
         {submitting && (
           <div className="flex justify-start">
-            {liveReasoning ? (
+            {thinkingLevel !== 'none' && liveReasoning ? (
               <div className="w-full max-w-[95%] sm:max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3 bg-[var(--bg-card)] border border-[var(--border-default)]">
                 <ThinkingProcessBlock
                   reasoning={liveReasoning}
@@ -699,7 +709,7 @@ export function AiModeView({
             ) : (
               <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm bg-[var(--bg-card)] border border-[var(--border-default)] text-xs text-[var(--text-muted)]">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {thinkingEnabled ? '等待 AI 思考...' : '正在生成...'}
+                思考中...
               </div>
             )}
           </div>
@@ -820,9 +830,9 @@ export function AiModeView({
                 <Camera className="w-4 h-4" />
               </button>
 
-              <ThinkingToggle
-                enabled={thinkingEnabled}
-                onChange={setThinkingEnabled}
+              <ThinkingSlider
+                value={thinkingLevel}
+                onChange={setThinkingLevel}
                 disabled={submitting}
               />
             </div>
