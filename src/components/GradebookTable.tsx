@@ -1,5 +1,8 @@
 import { useEffect, useState, type KeyboardEvent } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   Copy,
   Download,
@@ -19,6 +22,15 @@ import {
   getQuizFullScoreNames,
   parseScoreInput,
 } from '../utils/gradebookLogic';
+import {
+  buildIndexedStudents,
+  isSameSortKey,
+  nextGradebookSortState,
+  sortIndexedStudents,
+  type GradebookSortKey,
+  type GradebookSortState,
+  type SortDirection,
+} from '../utils/gradebookSort';
 
 interface GradebookTableProps {
   students: Student[];
@@ -64,6 +76,28 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function SortIndicator({ direction }: { direction: SortDirection | null }) {
+  if (direction === 'desc') {
+    return (
+      <ArrowDown
+        className="w-3 h-3 shrink-0"
+        style={{ color: 'var(--accent-text)' }}
+      />
+    );
+  }
+  if (direction === 'asc') {
+    return (
+      <ArrowUp
+        className="w-3 h-3 shrink-0"
+        style={{ color: 'var(--accent-text)' }}
+      />
+    );
+  }
+  return (
+    <ArrowUpDown className="w-3 h-3 shrink-0 text-[var(--text-faint)] opacity-45 group-hover/sort:opacity-90 transition-opacity" />
+  );
+}
+
 export function GradebookTable({
   students,
   quizzes,
@@ -76,6 +110,7 @@ export function GradebookTable({
   onSelectStudentAnalytics,
 }: GradebookTableProps) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortState, setSortState] = useState<GradebookSortState | null>(null);
   const [editingCell, setEditingCell] = useState<EditingCell | null>(null);
   const [confirmDeleteQuizId, setConfirmDeleteQuizId] = useState<string | null>(null);
   const [fullScoreQuizId, setFullScoreQuizId] = useState<string | null>(null);
@@ -101,11 +136,41 @@ export function GradebookTable({
     return () => window.removeEventListener('keydown', handleEsc);
   }, [fullScoreQuizId]);
 
-  const filteredStudents = searchQuery.trim()
-    ? students.filter((s) =>
-        s.name.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+  const effectiveSortState =
+    sortState?.key.kind === 'quiz' &&
+    quizzes.every((q) => q.id !== (sortState.key as { kind: 'quiz'; quizId: string }).quizId)
+      ? null
+      : sortState;
+
+  const indexedStudents = buildIndexedStudents(students);
+  const filteredIndexedStudents = searchQuery.trim()
+    ? indexedStudents.filter((item) =>
+        item.student.name.toLowerCase().includes(searchQuery.trim().toLowerCase()),
       )
-    : students;
+    : indexedStudents;
+  const displayedStudents = sortIndexedStudents(
+    filteredIndexedStudents,
+    quizzes,
+    effectiveSortState,
+  );
+
+  function getColumnSortDirection(key: GradebookSortKey): SortDirection | null {
+    if (!effectiveSortState || !isSameSortKey(effectiveSortState.key, key)) {
+      return null;
+    }
+    return effectiveSortState.direction;
+  }
+
+  function getAriaSort(key: GradebookSortKey): 'descending' | 'ascending' | 'none' {
+    const dir = getColumnSortDirection(key);
+    if (dir === 'desc') return 'descending';
+    if (dir === 'asc') return 'ascending';
+    return 'none';
+  }
+
+  function handleToggleSort(clickedKey: GradebookSortKey) {
+    setSortState((prev) => nextGradebookSortState(prev, clickedKey));
+  }
 
   async function handleCopyFullScoreNames() {
     if (!activeFullScoreText) return;
@@ -272,22 +337,64 @@ export function GradebookTable({
           <table className="w-max min-w-full border-separate border-spacing-0 text-sm">
             <thead>
               <tr className="bg-[var(--bg-hover)]">
-                <th className="sticky top-0 left-0 z-30 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-4 py-3 border-b border-r border-[var(--border-default)] min-w-[116px] whitespace-nowrap">
-                  学生姓名
+                <th
+                  aria-sort={getAriaSort({ kind: 'student_no' })}
+                  className="sticky top-0 left-0 z-30 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-3.5 py-3 border-b border-r border-[var(--border-subtle)] w-[76px] min-w-[76px] whitespace-nowrap"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort({ kind: 'student_no' })}
+                    aria-label="按学号排序"
+                    className={`group/sort inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                      getColumnSortDirection({ kind: 'student_no' })
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>学号</span>
+                    <SortIndicator direction={getColumnSortDirection({ kind: 'student_no' })} />
+                  </button>
+                </th>
+                <th
+                  aria-sort={getAriaSort({ kind: 'student_name' })}
+                  className="sticky top-0 left-[76px] z-30 bg-[var(--bg-hover)] text-left font-medium text-xs text-[var(--text-secondary)] px-4 py-3 border-b border-r border-[var(--border-default)] min-w-[120px] whitespace-nowrap"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort({ kind: 'student_name' })}
+                    aria-label="按学生姓名排序"
+                    className={`group/sort inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                      getColumnSortDirection({ kind: 'student_name' })
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>学生姓名</span>
+                    <SortIndicator direction={getColumnSortDirection({ kind: 'student_name' })} />
+                  </button>
                 </th>
                 {quizzes.map((quiz) => {
                   const classAvg = calculateQuizClassAverage(quiz, 'raw');
                   const isConfirming = confirmDeleteQuizId === quiz.id;
+                  const quizSortKey: GradebookSortKey = { kind: 'quiz', quizId: quiz.id };
+                  const quizSortDir = getColumnSortDirection(quizSortKey);
                   return (
                     <th
                       key={quiz.id}
+                      aria-sort={getAriaSort(quizSortKey)}
                       className="sticky top-0 z-20 bg-[var(--bg-hover)] text-right font-medium px-3.5 py-3 border-b border-r border-[var(--border-subtle)] min-w-[148px] align-top"
                     >
                       <div className="space-y-0.5">
                         <div className="flex items-center justify-between gap-1.5">
-                          <div className="text-xs font-semibold text-[var(--text-primary)] truncate text-left">
-                            {quiz.title}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSort(quizSortKey)}
+                            aria-label={`按 ${quiz.title} 成绩排序`}
+                            className="group/sort flex-1 min-w-0 inline-flex items-center gap-1 text-left text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] transition-colors"
+                          >
+                            <span className="truncate">{quiz.title}</span>
+                            <SortIndicator direction={quizSortDir} />
+                          </button>
 
                           <div className="flex items-center gap-0.5 shrink-0">
                             {isConfirming ? (
@@ -335,12 +442,12 @@ export function GradebookTable({
                         </div>
 
                         <div className="text-[11px] font-normal text-[var(--text-muted)] font-mono-num text-left whitespace-nowrap">
-                          {quiz.date} · 满分 {quiz.maxScore}
+                          {quiz.date}
                         </div>
-                        <div className="flex items-center gap-2 text-[11px] font-normal font-mono-num text-left whitespace-nowrap">
-                          <span className="text-[var(--text-faint)]">
-                            均分 {classAvg !== null ? classAvg : '—'}
-                          </span>
+                        <div className="text-[11px] font-normal text-[var(--text-faint)] font-mono-num text-left whitespace-nowrap">
+                          均分 {classAvg !== null ? classAvg : '—'}/{quiz.maxScore}
+                        </div>
+                        <div className="text-left">
                           <button
                             type="button"
                             onClick={() => {
@@ -348,7 +455,7 @@ export function GradebookTable({
                               setFullScoreQuizId(quiz.id);
                             }}
                             aria-label={`查看 ${quiz.title} 满分名单`}
-                            className="font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap shrink-0"
+                            className="text-[11px] font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap"
                           >
                             满分名单
                           </button>
@@ -357,17 +464,32 @@ export function GradebookTable({
                     </th>
                   );
                 })}
-                <th className="sticky top-0 right-0 z-30 text-right font-medium text-xs text-[var(--text-secondary)] px-4 py-3 min-w-[104px] bg-[var(--bg-hover)] border-b border-l border-[var(--border-default)] whitespace-nowrap">
-                  历史平均分
+                <th
+                  aria-sort={getAriaSort({ kind: 'average' })}
+                  className="sticky top-0 right-0 z-30 text-right font-medium text-xs text-[var(--text-secondary)] px-4 py-3 min-w-[116px] bg-[var(--bg-hover)] border-b border-l border-[var(--border-default)] whitespace-nowrap"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort({ kind: 'average' })}
+                    aria-label="按历史平均分排序"
+                    className={`group/sort inline-flex items-center justify-end gap-1 ml-auto whitespace-nowrap transition-colors ${
+                      getColumnSortDirection({ kind: 'average' })
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <SortIndicator direction={getColumnSortDirection({ kind: 'average' })} />
+                    <span>历史平均分</span>
+                  </button>
                 </th>
               </tr>
             </thead>
 
             <tbody>
-              {filteredStudents.length === 0 ? (
+              {displayedStudents.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={quizzes.length + 2}
+                    colSpan={quizzes.length + 3}
                     className="px-4 py-10 text-center text-sm text-[var(--text-muted)]"
                   >
                     {students.length === 0
@@ -376,14 +498,17 @@ export function GradebookTable({
                   </td>
                 </tr>
               ) : (
-                filteredStudents.map((student) => {
+                displayedStudents.map(({ student, studentNoLabel }) => {
                   const avg = calculateStudentAverage(student.id, quizzes, 'raw');
                   return (
                     <tr
                       key={student.id}
                       className="group hover:bg-[var(--bg-hover)] transition-colors"
                     >
-                      <td className="sticky left-0 z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-b border-r border-[var(--border-default)] transition-colors whitespace-nowrap">
+                      <td className="sticky left-0 z-10 w-[76px] min-w-[76px] bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-3.5 py-2.5 border-b border-r border-[var(--border-subtle)] text-xs font-mono-num text-[var(--text-muted)] transition-colors whitespace-nowrap">
+                        {studentNoLabel}
+                      </td>
+                      <td className="sticky left-[76px] z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-b border-r border-[var(--border-default)] transition-colors whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => onSelectStudentAnalytics(student.id)}

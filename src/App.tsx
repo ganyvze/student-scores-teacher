@@ -777,7 +777,7 @@ function GradebookApp() {
     <>
     <div id="app-shell" className="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col">
       {/* Top Navigation Bar */}
-      <header className="bg-[var(--bg-card)] border-b border-[var(--border-default)] sticky top-0 z-30">
+      <header className="bg-[var(--bg-card)] border-b border-[var(--border-default)] sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between md:justify-normal gap-4">
           {/* Zone 1: Brand Wordmark */}
           <div className="flex items-center justify-start min-w-0">

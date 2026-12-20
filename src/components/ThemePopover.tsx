@@ -72,7 +72,7 @@ export function ThemePopover({
         <div
           role="dialog"
           aria-label="主题设置"
-          className="absolute right-0 mt-2 w-60 bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl shadow-lg p-3.5 z-40 space-y-3.5"
+          className="absolute right-0 mt-2 w-60 bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl shadow-lg p-3.5 z-50 space-y-3.5"
         >
           <div>
             <div className="text-[11px] font-medium text-[var(--text-muted)] mb-2">
