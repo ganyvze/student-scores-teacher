@@ -1393,3 +1393,208 @@ test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded
   );
   assert.equal(tables.scores.find((s) => s.student_id === 2 && s.quiz_id === 10), undefined);
 });
+
+test('AI mode proposes, validates, and atomically executes delete_student and delete_quiz with cascade cleanup', async () => {
+  const { db, tables } = createMockD1({
+    initialStudents: [
+      {
+        id: 1,
+        name: '林思雨',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1000,
+      },
+      {
+        id: 2,
+        name: '张子涵',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1001,
+      },
+    ],
+  });
+  tables.quizzes.push(
+    {
+      id: 10,
+      title: '第1次测验',
+      quiz_date: '2026-10-01',
+      max_score: 100,
+      created_at: 2000,
+    },
+    {
+      id: 11,
+      title: '第2次测验',
+      quiz_date: '2026-10-08',
+      max_score: 100,
+      created_at: 2001,
+    },
+  );
+  tables.scores.push(
+    { id: 1, student_id: 1, quiz_id: 10, score: 85, updated_at: 2000 },
+    { id: 2, student_id: 2, quiz_id: 10, score: 92, updated_at: 2000 },
+    { id: 3, student_id: 1, quiz_id: 11, score: 90, updated_at: 2001 },
+    { id: 4, student_id: 2, quiz_id: 11, score: 78, updated_at: 2001 },
+  );
+
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+  };
+  const teacherToken = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
+
+  // 1. Propose-edits normalizes delete_student/delete_quiz and strips contradictory actions on deleted targets
+  const originalFetch = globalThis.fetch;
+  let capturedSystemPrompt = '';
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const parsedBody = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ role?: string; content?: string }>;
+    };
+    capturedSystemPrompt = parsedBody.messages?.[0]?.content ?? '';
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: '拟删除学生**张子涵**和**第1次测验**，其关联成绩也将一并移除。',
+                actions: [
+                  { type: 'rename_student', studentId: '2', oldName: '张子涵', newName: '会被过滤的改名' },
+                  { type: 'upsert_score', studentId: '2', quizId: '11', newScore: 99 },
+                  { type: 'update_quiz', quizId: '10', title: '会被过滤的改名', quizDate: '2026-10-01', maxScore: 100 },
+                  { type: 'delete_student', studentId: '2', studentName: '错误名字会被修正' },
+                  { type: 'delete_student', studentId: '2', studentName: '重复删除会被去重' },
+                  { type: 'delete_quiz', quizId: '10', quizTitle: '错误标题会被修正' },
+                  { type: 'delete_student', studentId: '999', studentName: '不存在的学生' },
+                  { type: 'delete_quiz', quizId: '999', quizTitle: '不存在的小测' },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  let proposedActions: Array<Record<string, unknown>> = [];
+  try {
+    const proposeRes = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: '删除学生张子涵，并删除第1次测验', thinkingLevel: 'none' }),
+      }),
+      env,
+    });
+    assert.equal(proposeRes.status, 200);
+    const proposeJson = (await proposeRes.json()) as {
+      ok: boolean;
+      actions: Array<Record<string, unknown>>;
+    };
+    assert.equal(proposeJson.ok, true);
+    assert.match(capturedSystemPrompt, /delete_student/);
+    assert.match(capturedSystemPrompt, /delete_quiz/);
+    assert.equal(proposeJson.actions.length, 2);
+    assert.deepEqual(proposeJson.actions[0], {
+      type: 'delete_student',
+      studentId: '2',
+      studentName: '张子涵',
+    });
+    assert.deepEqual(proposeJson.actions[1], {
+      type: 'delete_quiz',
+      quizId: '10',
+      quizTitle: '第1次测验',
+      quizDate: '2026-10-01',
+    });
+    proposedActions = proposeJson.actions;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Confirm propose-edits stayed strictly read-only
+  assert.equal(tables.students.length, 2);
+  assert.equal(tables.quizzes.length, 2);
+  assert.equal(tables.scores.length, 4);
+
+  // 2. Reject conflicting actions BEFORE any D1 write occurs
+  const conflictRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [
+          { type: 'delete_student', studentId: '2', studentName: '张子涵' },
+          { type: 'rename_student', studentId: '2', oldName: '张子涵', newName: '张新' },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(conflictRes.status, 400);
+  assert.equal(tables.students.length, 2);
+
+  const dupDeleteRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [
+          { type: 'delete_quiz', quizId: '10', quizTitle: '第1次测验' },
+          { type: 'delete_quiz', quizId: '10', quizTitle: '第1次测验' },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(dupDeleteRes.status, 400);
+  assert.equal(tables.quizzes.length, 2);
+
+  // 3. Apply valid delete_student + delete_quiz atomically and verify cascade score cleanup
+  const applyRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions: proposedActions }),
+    }),
+    env,
+  });
+  assert.equal(applyRes.status, 200);
+  const applyJson = (await applyRes.json()) as {
+    ok: boolean;
+    appliedCount: number;
+    deletedStudents: number;
+    deletedQuizzes: number;
+  };
+  assert.equal(applyJson.ok, true);
+  assert.equal(applyJson.appliedCount, 2);
+  assert.equal(applyJson.deletedStudents, 1);
+  assert.equal(applyJson.deletedQuizzes, 1);
+
+  assert.deepEqual(
+    tables.students.map((s) => s.id),
+    [1],
+  );
+  assert.deepEqual(
+    tables.quizzes.map((q) => q.id),
+    [11],
+  );
+  assert.equal(tables.scores.length, 1);
+  assert.equal(tables.scores[0].student_id, 1);
+  assert.equal(tables.scores[0].quiz_id, 11);
+  assert.equal(tables.scores[0].score, 90);
+});
+

@@ -53,7 +53,7 @@ export function AiDiffApprovalView({
   );
 
   function startEditCell(row: DiffStudentRow, col: DiffQuizColumn) {
-    if (readOnly) return;
+    if (readOnly || row.isDeleted || col.isDeleted) return;
     const cell = matrix.cells[row.rowKey]?.[col.colKey];
     const current = cell?.newScore;
     setEditingCell({
@@ -102,8 +102,10 @@ export function AiDiffApprovalView({
 
   const newQuizCount = matrix.columns.filter((c) => c.isNew).length;
   const updatedQuizCount = matrix.columns.filter((c) => c.isUpdated).length;
+  const deletedQuizCount = matrix.columns.filter((c) => c.isDeleted).length;
   const newStudentCount = matrix.rows.filter((r) => r.isNew).length;
   const renamedStudentCount = matrix.rows.filter((r) => r.isRenamed).length;
+  const deletedStudentCount = matrix.rows.filter((r) => r.isDeleted).length;
 
   return (
     <div className="space-y-4 min-w-0">
@@ -127,8 +129,10 @@ export function AiDiffApprovalView({
                 matrix.changedCellCount > 0 ? `成绩变动 ${matrix.changedCellCount} 处` : null,
                 newStudentCount > 0 ? `新增学生 ${newStudentCount} 人` : null,
                 renamedStudentCount > 0 ? `改名 ${renamedStudentCount} 人` : null,
+                deletedStudentCount > 0 ? `删除学生 ${deletedStudentCount} 人` : null,
                 newQuizCount > 0 ? `新建小测 ${newQuizCount} 次` : null,
                 updatedQuizCount > 0 ? `更新小测 ${updatedQuizCount} 次` : null,
+                deletedQuizCount > 0 ? `删除小测 ${deletedQuizCount} 次` : null,
               ]
                 .filter(Boolean)
                 .join(' · ') || '点击任意单元格可手动微调新分数'}
@@ -210,24 +214,38 @@ export function AiDiffApprovalView({
                   学生姓名
                 </th>
                 {matrix.columns.map((col) => {
-                  const classAvg = calculateDiffColumnAverage(col.colKey, matrix.rows, matrix.cells);
+                  const classAvg = col.isDeleted
+                    ? null
+                    : calculateDiffColumnAverage(col.colKey, matrix.rows, matrix.cells);
                   return (
                     <th
                       key={col.colKey}
                       className="sticky top-0 z-20 bg-[var(--bg-hover)] text-right font-medium px-3.5 py-3 border-b border-r border-[var(--border-subtle)] min-w-[156px] align-top"
                       style={
-                        col.isNew || col.isUpdated
+                        col.isDeleted
                           ? {
                               background:
-                                'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-hover)',
+                                'linear-gradient(var(--danger-bg), var(--danger-bg)), var(--bg-hover)',
                             }
-                          : undefined
+                          : col.isNew || col.isUpdated
+                            ? {
+                                background:
+                                  'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-hover)',
+                              }
+                            : undefined
                       }
                     >
                       <div className="space-y-0.5 text-left">
                         <div className="flex items-center gap-1.5">
                           <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                            {col.oldTitle && col.oldTitle !== col.title ? (
+                            {col.isDeleted ? (
+                              <span
+                                className="line-through"
+                                style={{ color: 'var(--danger-text)' }}
+                              >
+                                {col.title}
+                              </span>
+                            ) : col.oldTitle && col.oldTitle !== col.title ? (
                               <>
                                 <span className="line-through text-[var(--text-faint)] font-normal mr-1">
                                   {col.oldTitle}
@@ -238,7 +256,18 @@ export function AiDiffApprovalView({
                               col.title
                             )}
                           </span>
-                          {col.isNew && (
+                          {col.isDeleted && (
+                            <span
+                              className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
+                              style={{
+                                backgroundColor: 'var(--bg-card)',
+                                color: 'var(--danger-text)',
+                              }}
+                            >
+                              删除
+                            </span>
+                          )}
+                          {col.isNew && !col.isDeleted && (
                             <span
                               className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
                               style={{
@@ -249,7 +278,7 @@ export function AiDiffApprovalView({
                               新增
                             </span>
                           )}
-                          {col.isUpdated && !col.isNew && (
+                          {col.isUpdated && !col.isNew && !col.isDeleted && (
                             <span
                               className="text-[10px] font-medium px-1.5 py-0.5 rounded shrink-0"
                               style={{
@@ -309,7 +338,9 @@ export function AiDiffApprovalView({
                 </tr>
               ) : (
                 matrix.rows.map((row) => {
-                  const rowAvg = calculateDiffRowAverage(row.rowKey, matrix.columns, matrix.cells);
+                  const rowAvg = row.isDeleted
+                    ? null
+                    : calculateDiffRowAverage(row.rowKey, matrix.columns, matrix.cells);
                   return (
                     <tr
                       key={row.rowKey}
@@ -318,16 +349,28 @@ export function AiDiffApprovalView({
                       <td
                         className="sticky left-0 z-10 bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] px-4 py-2.5 border-b border-r border-[var(--border-default)] transition-colors whitespace-nowrap"
                         style={
-                          row.isNew
+                          row.isDeleted
                             ? {
                                 background:
-                                  'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-card)',
+                                  'linear-gradient(var(--danger-bg), var(--danger-bg)), var(--bg-card)',
                               }
-                            : undefined
+                            : row.isNew
+                              ? {
+                                  background:
+                                    'linear-gradient(var(--delta-up-bg), var(--delta-up-bg)), var(--bg-card)',
+                                }
+                              : undefined
                         }
                       >
                         <div className="inline-flex items-center gap-1.5 text-sm font-medium">
-                          {row.isRenamed && row.oldName ? (
+                          {row.isDeleted ? (
+                            <span
+                              className="line-through"
+                              style={{ color: 'var(--danger-text)' }}
+                            >
+                              {row.displayName}
+                            </span>
+                          ) : row.isRenamed && row.oldName ? (
                             <>
                               <span className="line-through text-[var(--text-faint)] font-normal">
                                 {row.oldName}
@@ -347,7 +390,18 @@ export function AiDiffApprovalView({
                               {row.displayName}
                             </span>
                           )}
-                          {row.isNew && (
+                          {row.isDeleted && (
+                            <span
+                              className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                              style={{
+                                backgroundColor: 'var(--bg-card)',
+                                color: 'var(--danger-text)',
+                              }}
+                            >
+                              删除
+                            </span>
+                          )}
+                          {row.isNew && !row.isDeleted && (
                             <span
                               className="text-[10px] font-medium px-1.5 py-0.5 rounded"
                               style={{
@@ -363,7 +417,9 @@ export function AiDiffApprovalView({
 
                       {matrix.columns.map((col) => {
                         const cell = matrix.cells[row.rowKey]?.[col.colKey];
+                        const isRowOrColDeleted = row.isDeleted || col.isDeleted;
                         const isEditing =
+                          !isRowOrColDeleted &&
                           editingCell?.rowKey === row.rowKey &&
                           editingCell?.colKey === col.colKey;
 
@@ -372,12 +428,27 @@ export function AiDiffApprovalView({
                             key={col.colKey}
                             className="px-2 py-1.5 text-right border-b border-r border-[var(--border-subtle)] font-mono-num"
                             style={
-                              cell?.hasDiff
-                                ? { backgroundColor: 'var(--delta-up-bg)' }
-                                : undefined
+                              isRowOrColDeleted
+                                ? { backgroundColor: 'var(--danger-bg)' }
+                                : cell?.hasDiff
+                                  ? { backgroundColor: 'var(--delta-up-bg)' }
+                                  : undefined
                             }
                           >
-                            {isEditing ? (
+                            {isRowOrColDeleted ? (
+                              <div className="w-full h-8 px-2 inline-flex items-center justify-end text-sm">
+                                {cell?.oldScore !== null && cell?.oldScore !== undefined ? (
+                                  <span
+                                    className="line-through text-xs"
+                                    style={{ color: 'var(--danger-text)' }}
+                                  >
+                                    {cell.oldScore}
+                                  </span>
+                                ) : (
+                                  <span className="text-[var(--text-faint)] text-xs">缺考</span>
+                                )}
+                              </div>
+                            ) : isEditing ? (
                               <div className="flex flex-col items-end">
                                 <input
                                   type="text"
@@ -447,7 +518,17 @@ export function AiDiffApprovalView({
                         );
                       })}
 
-                      <td className="sticky right-0 z-10 px-4 py-2.5 text-right border-b border-l border-[var(--border-default)] font-mono-num text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] whitespace-nowrap transition-colors">
+                      <td
+                        className="sticky right-0 z-10 px-4 py-2.5 text-right border-b border-l border-[var(--border-default)] font-mono-num text-sm font-medium text-[var(--text-secondary)] bg-[var(--bg-card)] group-hover:bg-[var(--bg-hover)] whitespace-nowrap transition-colors"
+                        style={
+                          row.isDeleted
+                            ? {
+                                background:
+                                  'linear-gradient(var(--danger-bg), var(--danger-bg)), var(--bg-card)',
+                              }
+                            : undefined
+                        }
+                      >
                         {rowAvg !== null ? rowAvg : '—'}
                       </td>
                     </tr>

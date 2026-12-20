@@ -163,3 +163,60 @@ test('updateCellScoreInActions updates existing proposal, adds new edit, and rem
     assert.equal(addedAbsent[0].newScore, null);
   }
 });
+
+test('buildAiDiffMatrix handles delete_student and delete_quiz cleanly and excludes them from averages', () => {
+  const twoQuizzes: Quiz[] = [
+    ...baseQuizzes,
+    {
+      id: '20',
+      ownerId: 'd1',
+      title: '第2次测验',
+      date: '2026-10-10',
+      maxScore: 100,
+      scores: { '1': 90, '2': 70 },
+      isSample: false,
+      createdAtMs: 2001,
+      updatedAtMs: 2001,
+    },
+  ];
+
+  const actions: AiAction[] = [
+    { type: 'delete_student', studentId: '2', studentName: '张子涵' },
+    { type: 'delete_quiz', quizId: '20', quizTitle: '第2次测验', quizDate: '2026-10-10' },
+  ];
+
+  const matrix = buildAiDiffMatrix(baseStudents, twoQuizzes, actions);
+  const deletedRow = matrix.rows.find((r) => r.studentId === '2')!;
+  const survivingRow = matrix.rows.find((r) => r.studentId === '1')!;
+  const deletedCol = matrix.columns.find((c) => c.quizId === '20')!;
+  const survivingCol = matrix.columns.find((c) => c.quizId === '10')!;
+
+  assert.equal(deletedRow.isDeleted, true);
+  assert.equal(deletedRow.hasAnyChange, true);
+  assert.equal(survivingRow.isDeleted, false);
+  assert.equal(deletedCol.isDeleted, true);
+  assert.equal(survivingCol.isDeleted, false);
+  assert.equal(matrix.changedCellCount, 0);
+
+  // Deleted student and quiz cells show deleted status and null newScore
+  assert.equal(matrix.cells['stu:2']['quiz:10'].status, 'deleted');
+  assert.equal(matrix.cells['stu:2']['quiz:10'].newScore, null);
+  assert.equal(matrix.cells['stu:1']['quiz:20'].status, 'deleted');
+  assert.equal(matrix.cells['stu:1']['quiz:20'].newScore, null);
+
+  // Averages exclude deleted student and deleted quiz
+  assert.equal(calculateDiffColumnAverage('quiz:10', matrix.rows, matrix.cells), 85);
+  assert.equal(calculateDiffRowAverage('stu:1', matrix.columns, matrix.cells), 85);
+
+  // Editing a cell on a deleted row or column is a no-op
+  const unchanged = updateCellScoreInActions(
+    actions,
+    baseStudents,
+    twoQuizzes,
+    deletedRow,
+    survivingCol,
+    99,
+  );
+  assert.equal(unchanged.length, 2);
+});
+

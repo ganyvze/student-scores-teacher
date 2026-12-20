@@ -144,6 +144,12 @@ export interface RenameStudentAction {
   newName: string;
 }
 
+export interface DeleteStudentAction {
+  type: 'delete_student';
+  studentId: string;
+  studentName: string;
+}
+
 export interface CreateQuizAction {
   type: 'create_quiz';
   tempQuizKey: string;
@@ -158,6 +164,13 @@ export interface UpdateQuizAction {
   title: string;
   quizDate: string;
   maxScore: number;
+}
+
+export interface DeleteQuizAction {
+  type: 'delete_quiz';
+  quizId: string;
+  quizTitle: string;
+  quizDate?: string;
 }
 
 export interface UpsertScoreAction {
@@ -184,8 +197,10 @@ export interface DeleteScoreAction {
 export type AiAction =
   | AddStudentAction
   | RenameStudentAction
+  | DeleteStudentAction
   | CreateQuizAction
   | UpdateQuizAction
+  | DeleteQuizAction
   | UpsertScoreAction
   | DeleteScoreAction;
 
@@ -203,8 +218,10 @@ export interface AiApplyResponse {
   appliedCount: number;
   createdStudents: number;
   renamedStudents: number;
+  deletedStudents: number;
   createdQuizzes: number;
   updatedQuizzes: number;
+  deletedQuizzes: number;
   upsertedScores: number;
   deletedScores: number;
 }

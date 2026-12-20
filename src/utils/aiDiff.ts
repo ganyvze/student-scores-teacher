@@ -9,6 +9,7 @@ export interface DiffStudentRow {
   oldName: string | null;
   isNew: boolean;
   isRenamed: boolean;
+  isDeleted: boolean;
   hasAnyChange: boolean;
 }
 
@@ -24,6 +25,7 @@ export interface DiffQuizColumn {
   oldMaxScore: number | null;
   isNew: boolean;
   isUpdated: boolean;
+  isDeleted: boolean;
 }
 
 export type DiffCellStatus = 'unchanged' | 'changed' | 'added' | 'deleted';
@@ -74,6 +76,7 @@ export function buildAiDiffMatrix(
       oldName: null,
       isNew: false,
       isRenamed: false,
+      isDeleted: false,
       hasAnyChange: false,
     });
     rowOrder.push(key);
@@ -101,12 +104,13 @@ export function buildAiDiffMatrix(
       oldMaxScore: null,
       isNew: false,
       isUpdated: false,
+      isDeleted: false,
     });
     colOrder.push(key);
     quizTitleToKey.set(q.title.trim(), key);
   }
 
-  // Pass 1: apply student additions/renames and quiz creations/updates
+  // Pass 1: apply student additions/renames/deletes and quiz creations/updates/deletes
   for (const action of actions) {
     if (action.type === 'add_student') {
       const trimmed = action.name.trim();
@@ -123,6 +127,7 @@ export function buildAiDiffMatrix(
             oldName: null,
             isNew: true,
             isRenamed: false,
+            isDeleted: false,
             hasAnyChange: true,
           });
           rowOrder.push(key);
@@ -132,7 +137,7 @@ export function buildAiDiffMatrix(
     } else if (action.type === 'rename_student') {
       const key = getStudentRowKey(action.studentId);
       const row = rowMap.get(key);
-      if (row) {
+      if (row && !row.isDeleted) {
         const nextName = action.newName.trim();
         if (nextName && nextName !== row.displayName) {
           row.oldName = row.oldName ?? action.oldName ?? row.displayName;
@@ -141,6 +146,18 @@ export function buildAiDiffMatrix(
           row.hasAnyChange = true;
           studentNameToKey.set(nextName, key);
         }
+      }
+    } else if (action.type === 'delete_student') {
+      const key = getStudentRowKey(action.studentId);
+      const row = rowMap.get(key);
+      if (row) {
+        if (row.isRenamed && row.oldName) {
+          row.displayName = row.oldName;
+          row.oldName = null;
+          row.isRenamed = false;
+        }
+        row.isDeleted = true;
+        row.hasAnyChange = true;
       }
     } else if (action.type === 'create_quiz') {
       const tempKey = action.tempQuizKey.trim();
@@ -159,6 +176,7 @@ export function buildAiDiffMatrix(
           oldMaxScore: null,
           isNew: true,
           isUpdated: false,
+          isDeleted: false,
         });
         colOrder.push(key);
         quizTitleToKey.set(action.title.trim(), key);
@@ -166,7 +184,7 @@ export function buildAiDiffMatrix(
     } else if (action.type === 'update_quiz') {
       const key = getQuizColKey(action.quizId);
       const col = colMap.get(key);
-      if (col) {
+      if (col && !col.isDeleted) {
         const nextTitle = action.title.trim();
         const nextDate = action.quizDate.trim();
         const nextMax = roundToOneDecimal(action.maxScore);
@@ -180,6 +198,21 @@ export function buildAiDiffMatrix(
           col.isUpdated = true;
           quizTitleToKey.set(nextTitle, key);
         }
+      }
+    } else if (action.type === 'delete_quiz') {
+      const key = getQuizColKey(action.quizId);
+      const col = colMap.get(key);
+      if (col) {
+        if (col.isUpdated) {
+          if (col.oldTitle !== null) col.title = col.oldTitle;
+          if (col.oldDate !== null) col.date = col.oldDate;
+          if (col.oldMaxScore !== null) col.maxScore = col.oldMaxScore;
+          col.oldTitle = null;
+          col.oldDate = null;
+          col.oldMaxScore = null;
+          col.isUpdated = false;
+        }
+        col.isDeleted = true;
       }
     }
   }
@@ -210,12 +243,13 @@ export function buildAiDiffMatrix(
     }
   }
 
-  // Pass 2: apply score upserts and deletes
+  // Pass 2: apply score upserts and deletes (skip cells belonging to deleted rows/columns)
   for (const action of actions) {
     if (action.type === 'upsert_score') {
       const rKey = resolveActionRowKey(action.studentId, action.tempStudentName, action.studentName, rowMap, studentNameToKey);
       const cKey = resolveActionColKey(action.quizId, action.tempQuizKey, action.quizTitle, colMap, quizTitleToKey);
       if (!rKey || !cKey || !cells[rKey]?.[cKey]) continue;
+      if (rowMap.get(rKey)?.isDeleted || colMap.get(cKey)?.isDeleted) continue;
 
       const cell = cells[rKey][cKey];
       const normalizedNew =
@@ -235,6 +269,7 @@ export function buildAiDiffMatrix(
       const rKey = getStudentRowKey(action.studentId);
       const cKey = getQuizColKey(action.quizId);
       if (!cells[rKey]?.[cKey]) continue;
+      if (rowMap.get(rKey)?.isDeleted || colMap.get(cKey)?.isDeleted) continue;
 
       const cell = cells[rKey][cKey];
       cell.newScore = null;
@@ -245,6 +280,20 @@ export function buildAiDiffMatrix(
       } else {
         cell.status = 'unchanged';
         cell.hasDiff = false;
+      }
+    }
+  }
+
+  // Mark cells under deleted students or deleted quizzes as deleted
+  for (const rKey of rowOrder) {
+    const row = rowMap.get(rKey)!;
+    for (const cKey of colOrder) {
+      const col = colMap.get(cKey)!;
+      if (row.isDeleted || col.isDeleted) {
+        const cell = cells[rKey][cKey];
+        cell.newScore = null;
+        cell.status = cell.oldScore !== null ? 'deleted' : 'unchanged';
+        cell.hasDiff = cell.oldScore !== null;
       }
     }
   }
@@ -262,7 +311,9 @@ export function buildAiDiffMatrix(
   let changedRowCount = 0;
   for (const row of rows) {
     if (row.hasAnyChange) changedRowCount += 1;
+    if (row.isDeleted) continue;
     for (const col of columns) {
+      if (col.isDeleted) continue;
       if (cells[row.rowKey]?.[col.colKey]?.hasDiff) {
         changedCellCount += 1;
       }
@@ -322,6 +373,9 @@ export function updateCellScoreInActions(
   col: DiffQuizColumn,
   nextScore: number | null,
 ): AiAction[] {
+  if (row.isDeleted || col.isDeleted) {
+    return actions;
+  }
   const normalizedNext =
     typeof nextScore === 'number' && Number.isFinite(nextScore)
       ? roundToOneDecimal(nextScore)
@@ -398,6 +452,7 @@ export function calculateDiffColumnAverage(
 ): number | null {
   const vals: number[] = [];
   for (const row of rows) {
+    if (row.isDeleted) continue;
     const score = cells[row.rowKey]?.[colKey]?.newScore;
     if (typeof score === 'number' && Number.isFinite(score)) {
       vals.push(score);
@@ -415,6 +470,7 @@ export function calculateDiffRowAverage(
 ): number | null {
   const vals: number[] = [];
   for (const col of columns) {
+    if (col.isDeleted) continue;
     const score = cells[rowKey]?.[col.colKey]?.newScore;
     if (typeof score === 'number' && Number.isFinite(score)) {
       vals.push(score);

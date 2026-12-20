@@ -1608,15 +1608,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       '你是「简记成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
       '最终输出必须是合法的 JSON 对象（不要用 Markdown 代码块包裹，不要在 JSON 前后输出额外说明文字），格式为：{"summary": "...", "actions": [...]}。',
       '严禁返回任何 SQL 语句或解释性代码。',
-      '你只能使用以下 6 种受控 action.type：',
+      '你只能使用以下 8 种受控 action.type：',
       '1. add_student: {"type":"add_student","name":"学生姓名"}（去除首尾空格，若已存在于 students 则不要重复添加）。',
       '2. rename_student: {"type":"rename_student","studentId":"ID","oldName":"原姓名","newName":"新姓名"}。',
-      '3. create_quiz: {"type":"create_quiz","tempQuizKey":"new_quiz_1","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}（未指定日期时使用今天日期，未指定满分时默认 100）。',
-      '4. update_quiz: {"type":"update_quiz","quizId":"ID","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}。',
-      '5. upsert_score: {"type":"upsert_score","studentId":"ID或null","tempStudentName":"新学生名或null","quizId":"ID或null","tempQuizKey":"新建小测key或null","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null,"newScore":新分数或null}（newScore 为 null 表示缺考）。',
-      '6. delete_score: {"type":"delete_score","studentId":"ID","quizId":"ID","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null}。',
+      '3. delete_student: {"type":"delete_student","studentId":"ID","studentName":"学生姓名"}（删除该学生及其全部测验成绩，仅在老师明确要求删除学生时使用）。',
+      '4. create_quiz: {"type":"create_quiz","tempQuizKey":"new_quiz_1","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}（未指定日期时使用今天日期，未指定满分时默认 100）。',
+      '5. update_quiz: {"type":"update_quiz","quizId":"ID","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}。',
+      '6. delete_quiz: {"type":"delete_quiz","quizId":"ID","quizTitle":"小测名称","quizDate":"YYYY-MM-DD"}（删除该次测验及该次测验的所有学生成绩，仅在老师明确要求删除测验/小测/考试时使用）。',
+      '7. upsert_score: {"type":"upsert_score","studentId":"ID或null","tempStudentName":"新学生名或null","quizId":"ID或null","tempQuizKey":"新建小测key或null","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null,"newScore":新分数或null}（newScore 为 null 表示缺考）。',
+      '8. delete_score: {"type":"delete_score","studentId":"ID","quizId":"ID","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null}。',
       '约束规则：',
-      '- summary 使用简体中文简洁总结本次拟变更内容，可使用基础 Markdown（加粗、列表），不要编造未识别到的成绩。',
+      '- summary 使用简体中文简洁总结本次拟变更内容，可使用基础 Markdown（加粗、列表），不要编造未识别到的成绩；涉及删除学生或测验时，在 summary 中明确提醒该学生或测验的关联成绩也将一并移除。',
+      '- 不要对同一个正在被删除的学生（delete_student）或测验（delete_quiz）同时生成改名、更新或改分操作。',
       '- 如果照片中部分数字模糊或有疑问，请在 summary 中明确提醒老师核对。',
       '- 如果老师的指令只是提问或无需改动数据，请返回 actions: [] 并在 summary 中回答。',
       '- 严格比对上下文中的现有学生 ID、小测 ID 和已有成绩，避免重复建表或覆盖未提及的记录。',
@@ -2053,6 +2056,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const addStudents: Array<{ name: string }> = [];
     const addStudentNameSet = new Set<string>();
     const renameStudents: Array<{ studentId: number; newName: string }> = [];
+    const deleteStudents: number[] = [];
+    const deleteStudentIdSet = new Set<number>();
     const createQuizzes: Array<{
       tempQuizKey: string;
       title: string;
@@ -2066,6 +2071,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       quizDate: string;
       maxScore: number;
     }> = [];
+    const deleteQuizzes: number[] = [];
+    const deleteQuizIdSet = new Set<number>();
     const upsertScores: Array<{
       studentId: number | null;
       tempStudentName: string | null;
@@ -2221,14 +2228,60 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           return jsonResponse({ error: `第 ${i + 1} 条删除成绩的目标不存在` }, 400);
         }
         deleteScores.push({ studentId, quizId });
+      } else if (type === 'delete_student') {
+        const studentId = parseFlexiblePositiveIntId(item.studentId);
+        if (studentId === null || !existingStudentsById.has(studentId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条删除的学生不存在` }, 400);
+        }
+        if (deleteStudentIdSet.has(studentId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条重复删除同一位学生` }, 400);
+        }
+        deleteStudentIdSet.add(studentId);
+        deleteStudents.push(studentId);
+      } else if (type === 'delete_quiz') {
+        const quizId = parseFlexiblePositiveIntId(item.quizId);
+        if (quizId === null || !existingQuizzesById.has(quizId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条删除的小测不存在` }, 400);
+        }
+        if (deleteQuizIdSet.has(quizId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条重复删除同一次小测` }, 400);
+        }
+        deleteQuizIdSet.add(quizId);
+        deleteQuizzes.push(quizId);
       } else {
         return jsonResponse({ error: `第 ${i + 1} 条包含不支持的操作类型：${type}` }, 400);
       }
     }
 
-    // Check student name uniqueness after applying renames + additions
+    // Check conflicts with deleted students or deleted quizzes before any write occurs
+    for (const rn of renameStudents) {
+      if (deleteStudentIdSet.has(rn.studentId)) {
+        return jsonResponse({ error: '不能对同一位学生同时执行改名和删除操作' }, 400);
+      }
+    }
+    for (const uq of updateQuizzes) {
+      if (deleteQuizIdSet.has(uq.quizId)) {
+        return jsonResponse({ error: '不能对同一次小测同时执行更新和删除操作' }, 400);
+      }
+    }
+    for (const sc of upsertScores) {
+      if (
+        (sc.studentId !== null && deleteStudentIdSet.has(sc.studentId)) ||
+        (sc.quizId !== null && deleteQuizIdSet.has(sc.quizId))
+      ) {
+        return jsonResponse({ error: '不能同时修改和删除同一学生或小测的成绩' }, 400);
+      }
+    }
+    for (const del of deleteScores) {
+      if (deleteStudentIdSet.has(del.studentId) || deleteQuizIdSet.has(del.quizId)) {
+        return jsonResponse({ error: '不能对正在删除的学生或小测同时执行单独删分操作' }, 400);
+      }
+    }
+
+    // Check student name uniqueness after applying deletes + renames + additions
     const finalNameSet = new Set<string>();
-    for (const [, name] of simulatedNameById.entries()) {
+    for (const [sid, name] of simulatedNameById.entries()) {
+      if (deleteStudentIdSet.has(sid)) continue;
       if (finalNameSet.has(name)) {
         return jsonResponse({ error: `已存在同名学生：${name}` }, 409);
       }
@@ -2290,7 +2343,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       createdQuizIdByTempKey.set(qz.tempQuizKey, newId);
     }
 
-    // Phase 2: atomically batch all renames, quiz updates, score upserts, and score deletes
+    // Phase 2: atomically batch all renames, quiz updates, score upserts, score deletes, and student/quiz deletions
     const batchStatements: D1PreparedStatement[] = [];
 
     for (const rn of renameStudents) {
@@ -2332,6 +2385,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
     }
 
+    for (const studentId of deleteStudents) {
+      batchStatements.push(
+        db.prepare('DELETE FROM scores WHERE student_id = ?').bind(studentId),
+        db.prepare('DELETE FROM students WHERE id = ?').bind(studentId),
+      );
+    }
+
+    for (const quizId of deleteQuizzes) {
+      batchStatements.push(
+        db.prepare('DELETE FROM scores WHERE quiz_id = ?').bind(quizId),
+        db.prepare('DELETE FROM quizzes WHERE id = ?').bind(quizId),
+      );
+    }
+
     if (batchStatements.length > 0) {
       await db.batch(batchStatements);
     }
@@ -2341,14 +2408,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       appliedCount:
         addStudents.length +
         renameStudents.length +
+        deleteStudents.length +
         createQuizzes.length +
         updateQuizzes.length +
+        deleteQuizzes.length +
         upsertScores.length +
         deleteScores.length,
       createdStudents: addStudents.length,
       renamedStudents: renameStudents.length,
+      deletedStudents: deleteStudents.length,
       createdQuizzes: createQuizzes.length,
       updatedQuizzes: updateQuizzes.length,
+      deletedQuizzes: deleteQuizzes.length,
       upsertedScores: upsertScores.length,
       deletedScores: deleteScores.length,
     });
@@ -2561,6 +2632,8 @@ function normalizeProposedActions(
 ): Array<Record<string, unknown>> {
   if (!Array.isArray(rawActions)) return [];
   const results: Array<Record<string, unknown>> = [];
+  const deletedStudentIds = new Set<string>();
+  const deletedQuizIds = new Set<string>();
 
   for (const rawItem of rawActions.slice(0, AI_MAX_ACTIONS)) {
     if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue;
@@ -2587,6 +2660,18 @@ function normalizeProposedActions(
         studentId: sid,
         oldName: authoritativeOldName,
         newName,
+      });
+    } else if (type === 'delete_student') {
+      const parsedSid = parseFlexiblePositiveIntId(item.studentId);
+      if (parsedSid === null) continue;
+      const sid = String(parsedSid);
+      const studentName = studentById.get(sid);
+      if (!studentName || deletedStudentIds.has(sid)) continue;
+      deletedStudentIds.add(sid);
+      results.push({
+        type: 'delete_student',
+        studentId: sid,
+        studentName,
       });
     } else if (type === 'create_quiz') {
       const tempQuizKey =
@@ -2631,6 +2716,19 @@ function normalizeProposedActions(
         title,
         quizDate,
         maxScore,
+      });
+    } else if (type === 'delete_quiz') {
+      const parsedQid = parseFlexiblePositiveIntId(item.quizId);
+      if (parsedQid === null) continue;
+      const qid = String(parsedQid);
+      const quiz = quizById.get(qid);
+      if (!quiz || deletedQuizIds.has(qid)) continue;
+      deletedQuizIds.add(qid);
+      results.push({
+        type: 'delete_quiz',
+        quizId: qid,
+        quizTitle: quiz.title,
+        quizDate: quiz.quizDate,
       });
     } else if (type === 'upsert_score') {
       const parsedSid = parseFlexiblePositiveIntId(item.studentId);
@@ -2705,6 +2803,23 @@ function normalizeProposedActions(
     }
   }
 
-  return results;
+  if (deletedStudentIds.size === 0 && deletedQuizIds.size === 0) {
+    return results;
+  }
+
+  return results.filter((r) => {
+    const t = r.type;
+    if (t === 'rename_student' && deletedStudentIds.has(String(r.studentId))) {
+      return false;
+    }
+    if (t === 'update_quiz' && deletedQuizIds.has(String(r.quizId))) {
+      return false;
+    }
+    if (t === 'upsert_score' || t === 'delete_score') {
+      if (r.studentId && deletedStudentIds.has(String(r.studentId))) return false;
+      if (r.quizId && deletedQuizIds.has(String(r.quizId))) return false;
+    }
+    return true;
+  });
 }
 
