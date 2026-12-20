@@ -6,6 +6,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type WheelEvent,
 } from 'react';
 import {
   ArrowLeft,
@@ -39,6 +40,11 @@ import {
   saveAiChatHistory,
 } from '../utils/aiChatStorage';
 import { retryUntilSameErrorLimit } from '../utils/aiRetry';
+import {
+  shouldInterruptAutoScrollOnUserScroll,
+  shouldInterruptAutoScrollOnWheel,
+  type ScrollMetrics,
+} from '../utils/aiAutoScroll';
 import { SafeMarkdown } from './SafeMarkdown';
 import { ThinkingSlider } from './ThinkingSlider';
 import { AiActionCard } from './AiActionCard';
@@ -72,10 +78,67 @@ function ThinkingProcessBlock({
   autoCollapsed?: boolean;
 }) {
   const [expanded, setExpanded] = useState(!autoCollapsed);
+  const reasoningBoxRef = useRef<HTMLDivElement | null>(null);
+  const innerScrollInterruptedRef = useRef(false);
+  const innerProgrammaticScrollRef = useRef(false);
+  const innerPrevMetricsRef = useRef<ScrollMetrics>({
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+  });
 
   useEffect(() => {
     setExpanded(!autoCollapsed);
   }, [autoCollapsed]);
+
+  useEffect(() => {
+    if (streaming) {
+      innerScrollInterruptedRef.current = false;
+    }
+  }, [streaming]);
+
+  useEffect(() => {
+    const el = reasoningBoxRef.current;
+    if (!el || !streaming || !expanded || innerScrollInterruptedRef.current) return;
+    innerProgrammaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    innerPrevMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+    const raf = window.requestAnimationFrame(() => {
+      innerProgrammaticScrollRef.current = false;
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [reasoning, streaming, expanded]);
+
+  function handleReasoningWheel(e: WheelEvent<HTMLDivElement>) {
+    if (streaming && shouldInterruptAutoScrollOnWheel(e.deltaY)) {
+      innerScrollInterruptedRef.current = true;
+    }
+  }
+
+  function handleReasoningScroll() {
+    const el = reasoningBoxRef.current;
+    if (!el) return;
+    const nextMetrics: ScrollMetrics = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    };
+    if (
+      streaming &&
+      shouldInterruptAutoScrollOnUserScroll(
+        innerPrevMetricsRef.current,
+        nextMetrics,
+        innerProgrammaticScrollRef.current,
+      )
+    ) {
+      innerScrollInterruptedRef.current = true;
+    }
+    innerPrevMetricsRef.current = nextMetrics;
+  }
 
   const roundedSec =
     typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
@@ -107,7 +170,12 @@ function ThinkingProcessBlock({
         )}
       </button>
       {expanded && (
-        <div className="px-3 py-2.5 border-t border-[var(--border-subtle)] text-xs text-[var(--text-muted)] whitespace-pre-wrap break-words leading-relaxed max-h-56 overflow-y-auto table-scrollbar">
+        <div
+          ref={reasoningBoxRef}
+          onWheel={handleReasoningWheel}
+          onScroll={handleReasoningScroll}
+          className="px-3 py-2.5 border-t border-[var(--border-subtle)] text-xs text-[var(--text-muted)] whitespace-pre-wrap break-words leading-relaxed max-h-56 overflow-y-auto table-scrollbar"
+        >
           {reasoning}
         </div>
       )}
@@ -157,7 +225,16 @@ export function AiModeView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollInterruptedRef = useRef(false);
+  const programmaticScrollRef = useRef(false);
+  const prevScrollMetricsRef = useRef<ScrollMetrics>({
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+  });
+  const didInitialScrollRef = useRef(false);
+  const prevMessageCountRef = useRef(messages.length);
   const dragDepthRef = useRef(0);
   const thinkingStartMsRef = useRef<number | null>(null);
 
@@ -189,8 +266,57 @@ export function AiModeView({
   }, [messages]);
 
   useEffect(() => {
-    bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const container = scrollContainerRef.current;
+    const messageAppended = messages.length > prevMessageCountRef.current;
+    prevMessageCountRef.current = messages.length;
+
+    const isInitial = !didInitialScrollRef.current;
+    if (isInitial && container) {
+      didInitialScrollRef.current = true;
+    }
+
+    if (!container || autoScrollInterruptedRef.current) return;
+    if (!isInitial && !submitting && !messageAppended) return;
+
+    programmaticScrollRef.current = true;
+    container.scrollTop = container.scrollHeight;
+    prevScrollMetricsRef.current = {
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+    };
+    const raf = window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [messages, submitting, liveReasoning, liveThinkingDone]);
+
+  function handleConversationWheel(e: WheelEvent<HTMLDivElement>) {
+    if (submitting && shouldInterruptAutoScrollOnWheel(e.deltaY)) {
+      autoScrollInterruptedRef.current = true;
+    }
+  }
+
+  function handleConversationScroll() {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const nextMetrics: ScrollMetrics = {
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+    };
+    if (
+      submitting &&
+      shouldInterruptAutoScrollOnUserScroll(
+        prevScrollMetricsRef.current,
+        nextMetrics,
+        programmaticScrollRef.current,
+      )
+    ) {
+      autoScrollInterruptedRef.current = true;
+    }
+    prevScrollMetricsRef.current = nextMetrics;
+  }
 
   function handleDeleteTurn(messageIds: string[]) {
     setMessages((prev) => deleteTurnFromMessages(prev, messageIds));
@@ -302,6 +428,7 @@ export function AiModeView({
     }
 
     setComposerError(null);
+    autoScrollInterruptedRef.current = false;
     const attached = images;
     const requestedLevel = thinkingLevel;
     const allowReasoning = requestedLevel !== 'none';
@@ -590,7 +717,13 @@ export function AiModeView({
       </div>
 
       {/* Scrollable conversation stream */}
-      <div className="flex-1 overflow-y-auto table-scrollbar py-5 space-y-6 px-0.5">
+      <div
+        ref={scrollContainerRef}
+        onWheel={handleConversationWheel}
+        onScroll={handleConversationScroll}
+        data-testid="ai-conversation-scroll"
+        className="flex-1 overflow-y-auto table-scrollbar py-5 space-y-6 px-0.5"
+      >
         {groupMessagesIntoTurns(messages).map((turn) => (
           <div key={turn.id} className="space-y-3">
             {turn.user && (
@@ -714,7 +847,6 @@ export function AiModeView({
             )}
           </div>
         )}
-        <div ref={bottomAnchorRef} />
       </div>
 
       {/* Composer */}
