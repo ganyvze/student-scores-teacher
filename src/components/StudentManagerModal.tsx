@@ -723,7 +723,6 @@ export function StudentManagerModal({
                                       setConfirmDeleteId(null);
                                       setEditingId(null);
                                     }}
-                                    title="重置凭据（访问码 + 二维码）"
                                     aria-label={`重置 ${student.name} 的凭据（访问码 + 二维码）`}
                                     className="inline-flex items-center gap-1 h-7 px-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-md transition-colors whitespace-nowrap"
                                   >

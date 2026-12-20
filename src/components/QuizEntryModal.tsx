@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { X } from 'lucide-react';
 import type { Quiz, Student } from '../types/gradebook';
+import { DatePickerInput } from './DatePickerInput';
 import {
   parseScoreInput,
   QUIZ_DATE_REGEX,
@@ -202,12 +203,11 @@ export function QuizEntryModal({
                 >
                   日期
                 </label>
-                <input
+                <DatePickerInput
                   id="quiz-date-input"
-                  type="date"
                   value={date}
-                  onChange={(e) => setDate(e.target.value)}
-                  className="w-full h-10 px-3 text-sm font-mono-num bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)]"
+                  onChange={setDate}
+                  disabled={submitting}
                 />
               </div>
 

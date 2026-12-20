@@ -491,7 +491,6 @@ export function AiDiffApprovalView({
                                     ? 'cursor-default'
                                     : 'hover:bg-[var(--bg-subtle)] cursor-pointer'
                                 }`}
-                                title={readOnly ? undefined : '点击修改新分数（留空为缺考）'}
                               >
                                 {cell?.hasDiff ? (
                                   <>

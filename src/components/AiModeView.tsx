@@ -723,11 +723,6 @@ export function AiModeView({
               type="button"
               disabled={submitting || !hasActiveTopicMessages}
               onClick={handleStartNewTopic}
-              title={
-                hasActiveTopicMessages
-                  ? '保留以上记录，开启一段不带上下文的新对话'
-                  : '当前已是新话题'
-              }
               className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 disabled:pointer-events-none rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <MessageSquarePlus className="w-3.5 h-3.5" />
@@ -860,7 +855,6 @@ export function AiModeView({
                   type="button"
                   onClick={() => handleDeleteTurn(turn.messageIds)}
                   aria-label="删除本轮对话"
-                  title="删除本轮对话"
                   className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-[var(--text-faint)] hover:text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -1000,7 +994,6 @@ export function AiModeView({
                 disabled={submitting || compressing || images.length >= AI_MAX_IMAGES}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="上传图片"
-                title="上传图片（支持拖拽或粘贴）"
                 className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-text)] bg-[var(--accent-soft)] hover:bg-[var(--accent-soft-fill)] border border-[var(--accent-ring)] disabled:opacity-45 transition-colors"
               >
                 <ImagePlus className="w-4 h-4" />
@@ -1011,7 +1004,6 @@ export function AiModeView({
                 disabled={submitting || compressing || images.length >= AI_MAX_IMAGES}
                 onClick={() => cameraInputRef.current?.click()}
                 aria-label="拍照上传"
-                title="拍照上传"
                 className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-text)] bg-[var(--accent-soft)] hover:bg-[var(--accent-soft-fill)] border border-[var(--accent-ring)] disabled:opacity-45 transition-colors"
               >
                 <Camera className="w-4 h-4" />
