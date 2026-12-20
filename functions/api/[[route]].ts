@@ -38,7 +38,7 @@ export interface PagesContext {
 interface SessionPayload {
   role: 'teacher';
   iat: number;
-  exp: number;
+  exp: number | null;
   nonce: string;
 }
 
@@ -80,7 +80,8 @@ interface LoginAttemptRow {
 }
 
 const SESSION_COOKIE_NAME = 'jianji_session';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+// 10 years in seconds (within signed 32-bit int; combined with exp: null and silent renewal for permanent login)
+const SESSION_COOKIE_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60;
 const LOGIN_MAX_FAILED_ATTEMPTS = 5;
 const LOGIN_LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -341,7 +342,7 @@ export async function createSessionToken(env: Env, nowMs = Date.now()): Promise<
   const payload: SessionPayload = {
     role: 'teacher',
     iat: nowMs,
-    exp: nowMs + SESSION_TTL_MS,
+    exp: null,
     nonce: toBase64Url(nonceBytes),
   };
   const payloadEncoded = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
@@ -387,11 +388,18 @@ export async function verifySessionToken(
     const parsed = JSON.parse(textDecoder.decode(payloadBytes)) as Partial<SessionPayload>;
     if (
       parsed.role !== 'teacher' ||
-      typeof parsed.exp !== 'number' ||
-      typeof parsed.iat !== 'number' ||
-      parsed.exp <= nowMs
+      typeof parsed.iat !== 'number'
     ) {
       return false;
+    }
+    if (parsed.exp !== undefined && parsed.exp !== null) {
+      if (
+        typeof parsed.exp !== 'number' ||
+        !Number.isFinite(parsed.exp) ||
+        parsed.exp <= nowMs
+      ) {
+        return false;
+      }
     }
     return true;
   } catch {
@@ -609,10 +617,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
   }
 
-  // 2. Public session status check
+  // 2. Public session status check (also refreshes permanent cookie Max-Age when active)
   if (path === '/api/auth/session' && method === 'GET') {
     const token = parseCookie(request.headers.get('cookie'), SESSION_COOKIE_NAME);
     const authenticated = await verifySessionToken(token, env);
+    if (authenticated && token) {
+      const refreshedCookie = buildSessionCookieHeader(
+        request,
+        token,
+        SESSION_COOKIE_MAX_AGE_SECONDS,
+      );
+      return jsonResponse({ authenticated, passwordConfigured }, 200, {
+        'Set-Cookie': refreshedCookie,
+      });
+    }
     return jsonResponse({ authenticated, passwordConfigured });
   }
 
@@ -695,7 +713,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const token = await createSessionToken(env, now);
-    const cookieHeader = buildSessionCookieHeader(request, token, Math.floor(SESSION_TTL_MS / 1000));
+    const cookieHeader = buildSessionCookieHeader(request, token, SESSION_COOKIE_MAX_AGE_SECONDS);
     return jsonResponse({ ok: true, authenticated: true }, 200, {
       'Set-Cookie': cookieHeader,
     });

@@ -563,15 +563,19 @@ function createMockD1(options?: {
   return { db, schemaStatements, alterStatements, studentColumns, tables };
 }
 
-test('HMAC-SHA256 token creation and verification validates signature and expiry', async () => {
+test('HMAC-SHA256 permanent token verification validates signature and supports finite exp compatibility', async () => {
   const env: Env = { ACCESS_PASSWORD: 'test-secret-password' };
   const now = 1_700_000_000_000;
   const token = await createSessionToken(env, now);
 
   assert.equal(await verifySessionToken(token, env, now + 1000), true);
+  // Permanent token remains valid indefinitely (e.g., 100 years later)
+  assert.equal(
+    await verifySessionToken(token, env, now + 100 * 365 * 24 * 60 * 60 * 1000),
+    true,
+  );
   assert.equal(await verifySessionToken(`${token}x`, env, now + 1000), false);
   assert.equal(await verifySessionToken(token, { ACCESS_PASSWORD: 'wrong' }, now + 1000), false);
-  assert.equal(await verifySessionToken(token, env, now + 8 * 24 * 60 * 60 * 1000), false);
 });
 
 test('Shared D1 schema auto-migrates legacy students table without losing rows', async () => {
@@ -681,9 +685,20 @@ test('API auth rate limiting, Cache-Control, duplicate name checks, parent code 
   assert.equal(loginRes.headers.get('cache-control'), 'no-store, private');
   const setCookie = loginRes.headers.get('set-cookie') ?? '';
   assert.match(setCookie, /jianji_session=/);
+  assert.match(setCookie, /Max-Age=315360000/);
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /Secure/);
   const cookiePair = setCookie.split(';')[0];
+
+  // Active session check refreshes permanent cookie Max-Age
+  const sessionRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/auth/session', {
+      headers: { Cookie: cookiePair },
+    }),
+    env,
+  });
+  assert.equal(sessionRes.status, 200);
+  assert.match(sessionRes.headers.get('set-cookie') ?? '', /Max-Age=315360000/);
 
   // 4. Create students (trimmed) & reject duplicates
   const createStuRes = await onRequest({
