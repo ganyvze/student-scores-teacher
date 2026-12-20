@@ -835,7 +835,7 @@ export function AiModeView({
                 {liveThinkingDone && (
                   <div className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)]">
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    正在整理变更提案...
+                    正在编辑数据...
                   </div>
                 )}
               </div>
