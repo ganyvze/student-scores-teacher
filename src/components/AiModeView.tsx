@@ -10,7 +10,10 @@ import {
 import {
   ArrowLeft,
   ArrowUp,
+  Brain,
   Camera,
+  ChevronDown,
+  ChevronRight,
   ImagePlus,
   Loader2,
   RotateCcw,
@@ -24,7 +27,6 @@ import type {
   AiApplyResponse,
   AiChatMessage,
   AiImageAttachment,
-  AiThinkingLevel,
   Quiz,
   Student,
 } from '../types/gradebook';
@@ -35,11 +37,12 @@ import {
   loadAiChatHistory,
   saveAiChatHistory,
 } from '../utils/aiChatStorage';
+import { retryUntilSameErrorLimit } from '../utils/aiRetry';
 import { SafeMarkdown } from './SafeMarkdown';
-import { ThinkingSlider } from './ThinkingSlider';
+import { ThinkingToggle } from './ThinkingToggle';
 import { AiActionCard } from './AiActionCard';
 import { AiDiffApprovalView } from './AiDiffApprovalView';
-import { ApiError, proposeAiEditsApi } from '../services/apiClient';
+import { ApiError, proposeAiEditsStreamApi } from '../services/apiClient';
 
 interface AiModeViewProps {
   students: Student[];
@@ -56,6 +59,72 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function ThinkingProcessBlock({
+  reasoning,
+  durationSec,
+  streaming = false,
+  autoCollapsed = true,
+}: {
+  reasoning: string;
+  durationSec?: number;
+  streaming?: boolean;
+  autoCollapsed?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(!autoCollapsed);
+
+  useEffect(() => {
+    setExpanded(!autoCollapsed);
+  }, [autoCollapsed]);
+
+  const roundedSec =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? Math.max(1, Math.round(durationSec))
+      : 1;
+
+  return (
+    <div className="mb-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)] overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+      >
+        <span className="inline-flex items-center gap-1.5 min-w-0">
+          {streaming ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[#3B82F6]" />
+          ) : (
+            <Brain className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span className="truncate font-medium">
+            {streaming ? `思考中... ${roundedSec} 秒` : `已思考 ${roundedSec} 秒`}
+          </span>
+        </span>
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+        )}
+      </button>
+      {expanded && (
+        <div className="px-3 py-2.5 border-t border-[var(--border-subtle)] text-xs text-[var(--text-muted)] whitespace-pre-wrap break-words leading-relaxed max-h-56 overflow-y-auto table-scrollbar">
+          {reasoning}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const THINKING_TOGGLE_STORAGE_KEY = 'jianji_ai_thinking_enabled_v1';
+
+function loadThinkingEnabled(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    return window.localStorage.getItem(THINKING_TOGGLE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export function AiModeView({
   students,
   quizzes,
@@ -67,9 +136,12 @@ export function AiModeView({
   const [messages, setMessages] = useState<AiChatMessage[]>(() => loadAiChatHistory());
   const [prompt, setPrompt] = useState('');
   const [images, setImages] = useState<AiImageAttachment[]>([]);
-  const [thinkingLevel, setThinkingLevel] = useState<AiThinkingLevel>('LOW');
+  const [thinkingEnabled, setThinkingEnabled] = useState<boolean>(() => loadThinkingEnabled());
   const [compressing, setCompressing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [liveReasoning, setLiveReasoning] = useState('');
+  const [liveThinkingDone, setLiveThinkingDone] = useState(false);
+  const [liveThinkingSec, setLiveThinkingSec] = useState(1);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
@@ -82,6 +154,26 @@ export function AiModeView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
+  const thinkingStartMsRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THINKING_TOGGLE_STORAGE_KEY, String(thinkingEnabled));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [thinkingEnabled]);
+
+  useEffect(() => {
+    if (!submitting || liveThinkingDone || !liveReasoning) return;
+    const timer = window.setInterval(() => {
+      if (thinkingStartMsRef.current !== null) {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - thinkingStartMsRef.current) / 1000));
+        setLiveThinkingSec(elapsedSec);
+      }
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [submitting, liveThinkingDone, liveReasoning]);
 
   const activeReviewMessage = reviewMessageId
     ? messages.find((m) => m.id === reviewMessageId) ?? null
@@ -93,7 +185,7 @@ export function AiModeView({
 
   useEffect(() => {
     bottomAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, submitting]);
+  }, [messages, submitting, liveReasoning, liveThinkingDone]);
 
   function handleDeleteTurn(messageIds: string[]) {
     setMessages((prev) => deleteTurnFromMessages(prev, messageIds));
@@ -215,7 +307,7 @@ export function AiModeView({
         name: img.name,
         dataUrl: img.dataUrl,
       })),
-      thinkingLevel,
+      thinkingEnabled,
       createdAtMs: Date.now(),
     };
 
@@ -229,7 +321,7 @@ export function AiModeView({
         role: 'assistant',
         text: '',
         error:
-          '当前为本地预览模式，未连接 Cloudflare Pages 后端。部署并配置 D1、GEMINI_API_KEY 与 GEMINI_MODEL 后即可使用 AI 模式。',
+          '当前为本地预览模式，未连接 Cloudflare Pages 后端。部署并配置 D1 与 OPENROUTER_API_KEY 后即可使用 AI 模式。',
         createdAtMs: Date.now(),
       };
       setMessages((prev) => [...prev, errorMsg]);
@@ -237,15 +329,80 @@ export function AiModeView({
     }
 
     setSubmitting(true);
+    setLiveReasoning('');
+    setLiveThinkingDone(false);
+    setLiveThinkingSec(1);
+    thinkingStartMsRef.current = null;
+
+    let streamReasoningBuf = '';
+    let serverDurationSec: number | undefined;
+
     try {
-      const res = await proposeAiEditsApi({
-        prompt: trimmed,
-        images: attached.map((img) => ({
-          mimeType: img.mimeType,
-          base64Data: img.base64Data,
-        })),
-        thinkingLevel,
-      });
+      const res = await retryUntilSameErrorLimit(
+        async () => {
+          streamReasoningBuf = '';
+          serverDurationSec = undefined;
+          thinkingStartMsRef.current = null;
+          setLiveReasoning('');
+          setLiveThinkingDone(false);
+          setLiveThinkingSec(1);
+
+          return proposeAiEditsStreamApi(
+            {
+              prompt: trimmed,
+              images: attached.map((img) => ({
+                mimeType: img.mimeType,
+                base64Data: img.base64Data,
+              })),
+              thinkingEnabled,
+            },
+            {
+              onReasoningDelta: (delta) => {
+                if (thinkingStartMsRef.current === null) {
+                  thinkingStartMsRef.current = Date.now();
+                }
+                streamReasoningBuf += delta;
+                setLiveReasoning(streamReasoningBuf);
+              },
+              onThinkingDone: (durationMs) => {
+                const sec = Math.max(1, Math.round(durationMs / 1000));
+                serverDurationSec = sec;
+                setLiveThinkingSec(sec);
+                setLiveThinkingDone(true);
+              },
+            },
+          );
+        },
+        {
+          sameErrorLimit: 3,
+          maxTotalAttempts: 9,
+          retryDelayMs: 650,
+          shouldRetry: (err) => {
+            if (err instanceof ApiError) {
+              if (err.status === 401 || err.status === 400) return false;
+            }
+            if (err instanceof Error && err.name === 'AbortError') return false;
+            return true;
+          },
+          onRetry: () => {
+            // Silently clear partial stream buffer before retrying
+            setLiveReasoning('');
+            setLiveThinkingDone(false);
+            setLiveThinkingSec(1);
+            thinkingStartMsRef.current = null;
+          },
+        },
+      );
+
+      const finalReasoning = (res.reasoning ?? streamReasoningBuf).trim();
+      const computedSec =
+        finalReasoning
+          ? res.thinkingDurationSec ??
+            serverDurationSec ??
+            (thinkingStartMsRef.current !== null
+              ? Math.max(1, Math.round((Date.now() - thinkingStartMsRef.current) / 1000))
+              : 1)
+          : undefined;
 
       const assistantMsg: AiChatMessage = {
         id: `assistant_${Date.now()}`,
@@ -253,7 +410,8 @@ export function AiModeView({
         text: res.summary,
         actions: res.actions,
         proposalStatus: res.actions.length > 0 ? 'pending' : undefined,
-        thinkingLevel,
+        thinkingEnabled,
+        ...(finalReasoning ? { reasoning: finalReasoning, thinkingDurationSec: computedSec } : {}),
         createdAtMs: Date.now(),
       };
       setMessages((prev) => [...prev, assistantMsg]);
@@ -272,6 +430,9 @@ export function AiModeView({
       setMessages((prev) => [...prev, errorMsg]);
     } finally {
       setSubmitting(false);
+      setLiveReasoning('');
+      setLiveThinkingDone(false);
+      thinkingStartMsRef.current = null;
     }
   }
 
@@ -464,6 +625,13 @@ export function AiModeView({
                     </div>
                   ) : (
                     <>
+                      {turn.assistant.reasoning && (
+                        <ThinkingProcessBlock
+                          reasoning={turn.assistant.reasoning}
+                          durationSec={turn.assistant.thinkingDurationSec}
+                          autoCollapsed={true}
+                        />
+                      )}
                       <SafeMarkdown content={turn.assistant.text} />
                       {turn.assistant.actions && turn.assistant.actions.length > 0 && (
                         <AiActionCard
@@ -513,10 +681,27 @@ export function AiModeView({
 
         {submitting && (
           <div className="flex justify-start">
-            <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm bg-[var(--bg-card)] border border-[var(--border-default)] text-xs text-[var(--text-muted)]">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              正在思考...
-            </div>
+            {liveReasoning ? (
+              <div className="w-full max-w-[95%] sm:max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3 bg-[var(--bg-card)] border border-[var(--border-default)]">
+                <ThinkingProcessBlock
+                  reasoning={liveReasoning}
+                  durationSec={liveThinkingSec}
+                  streaming={!liveThinkingDone}
+                  autoCollapsed={liveThinkingDone}
+                />
+                {liveThinkingDone && (
+                  <div className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    正在整理变更提案...
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl rounded-tl-sm bg-[var(--bg-card)] border border-[var(--border-default)] text-xs text-[var(--text-muted)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                {thinkingEnabled ? '等待 AI 思考...' : '正在生成...'}
+              </div>
+            )}
           </div>
         )}
         <div ref={bottomAnchorRef} />
@@ -619,7 +804,7 @@ export function AiModeView({
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="上传图片"
                 title="上传图片（支持拖拽或粘贴）"
-                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 border border-transparent hover:border-[var(--border-default)] transition-colors"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-text)] bg-[var(--accent-soft)] hover:bg-[var(--accent-soft-fill)] border border-[var(--accent-ring)] disabled:opacity-45 transition-colors"
               >
                 <ImagePlus className="w-4 h-4" />
               </button>
@@ -630,14 +815,14 @@ export function AiModeView({
                 onClick={() => cameraInputRef.current?.click()}
                 aria-label="拍照上传"
                 title="拍照上传"
-                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45 border border-transparent hover:border-[var(--border-default)] transition-colors"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-text)] bg-[var(--accent-soft)] hover:bg-[var(--accent-soft-fill)] border border-[var(--accent-ring)] disabled:opacity-45 transition-colors"
               >
                 <Camera className="w-4 h-4" />
               </button>
 
-              <ThinkingSlider
-                value={thinkingLevel}
-                onChange={setThinkingLevel}
+              <ThinkingToggle
+                enabled={thinkingEnabled}
+                onChange={setThinkingEnabled}
                 disabled={submitting}
               />
             </div>

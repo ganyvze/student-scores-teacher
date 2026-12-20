@@ -194,6 +194,8 @@ export interface AiProposalResponse {
   summary: string;
   actions: AiAction[];
   model?: string;
+  reasoning?: string;
+  thinkingDurationSec?: number;
 }
 
 export interface AiApplyResponse {
@@ -226,7 +228,10 @@ export interface AiChatMessage {
   role: 'user' | 'assistant';
   text: string;
   images?: Array<{ id: string; name: string; dataUrl: string }>;
+  thinkingEnabled?: boolean;
   thinkingLevel?: AiThinkingLevel;
+  reasoning?: string;
+  thinkingDurationSec?: number;
   actions?: AiAction[];
   proposalStatus?: AiProposalStatus;
   appliedResult?: AiApplyResponse;

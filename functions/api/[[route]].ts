@@ -26,8 +26,7 @@ export interface Env {
   SESSION_SECRET?: string;
   COOKIE_SECRET?: string;
   PARENT_APP_URL?: string;
-  GEMINI_API_KEY?: string;
-  GEMINI_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
 }
 
 export interface PagesContext {
@@ -1520,17 +1519,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
   // POST /api/ai/propose-edits (STRICTLY READ-ONLY — never writes to D1)
   if (path === '/api/ai/propose-edits' && method === 'POST') {
-    const apiKey = env.GEMINI_API_KEY?.trim() ?? '';
-    const model = env.GEMINI_MODEL?.trim() ?? '';
+    const apiKey = env.OPENROUTER_API_KEY?.trim() ?? '';
     if (!apiKey) {
       return jsonResponse(
-        { error: '尚未配置 GEMINI_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
-        503,
-      );
-    }
-    if (!model) {
-      return jsonResponse(
-        { error: '尚未配置 GEMINI_MODEL 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
+        { error: '尚未配置 OPENROUTER_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
         503,
       );
     }
@@ -1538,7 +1530,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const body = await readJsonBody<{
       prompt?: unknown;
       images?: unknown;
-      thinkingLevel?: unknown;
+      thinkingEnabled?: unknown;
     }>(request);
     if (!body) {
       return jsonResponse({ error: '请求体无效' }, 400);
@@ -1546,7 +1538,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const prompt =
       typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
-    const thinkingLevel = parseThinkingLevel(body.thinkingLevel);
+    const thinkingEnabled = body.thinkingEnabled === true;
 
     const parsedImages = sanitizeAiImages(body.images);
     if ('error' in parsedImages) {
@@ -1613,14 +1605,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const todayStr = new Date().toISOString().slice(0, 10);
     const systemInstructionText = [
       '你是「简记成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
+      '最终输出必须是合法的 JSON 对象（不要用 Markdown 代码块包裹，不要在 JSON 前后输出额外说明文字），格式为：{"summary": "...", "actions": [...]}。',
       '严禁返回任何 SQL 语句或解释性代码。',
       '你只能使用以下 6 种受控 action.type：',
-      '1. add_student: 填写 name（去除首尾空格，若已存在于 students 则不要重复添加）。',
-      '2. rename_student: 填写 studentId、oldName、newName。',
-      '3. create_quiz: 填写 tempQuizKey（例如 "new_quiz_1"）、title、quizDate（YYYY-MM-DD，未指定时使用今天日期）、maxScore（正数，未指定时默认 100）。',
-      '4. update_quiz: 填写 quizId、title、quizDate、maxScore。',
-      '5. upsert_score: 修改或新增学生某次小测成绩。已有学生必须填写 studentId（字符串），新添加的学生填写 tempStudentName（等于 add_student.name）；已有小测必须填写 quizId（字符串），新建的小测填写 tempQuizKey（等于 create_quiz.tempQuizKey）。同时填写 studentName、quizTitle、oldScore（原分数，无则 null）、newScore（新分数，null 表示缺考）。',
-      '6. delete_score: 删除某学生某次小测记录，填写 studentId、quizId、studentName、quizTitle、oldScore。',
+      '1. add_student: {"type":"add_student","name":"学生姓名"}（去除首尾空格，若已存在于 students 则不要重复添加）。',
+      '2. rename_student: {"type":"rename_student","studentId":"ID","oldName":"原姓名","newName":"新姓名"}。',
+      '3. create_quiz: {"type":"create_quiz","tempQuizKey":"new_quiz_1","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}（未指定日期时使用今天日期，未指定满分时默认 100）。',
+      '4. update_quiz: {"type":"update_quiz","quizId":"ID","title":"名称","quizDate":"YYYY-MM-DD","maxScore":100}。',
+      '5. upsert_score: {"type":"upsert_score","studentId":"ID或null","tempStudentName":"新学生名或null","quizId":"ID或null","tempQuizKey":"新建小测key或null","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null,"newScore":新分数或null}（newScore 为 null 表示缺考）。',
+      '6. delete_score: {"type":"delete_score","studentId":"ID","quizId":"ID","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null}。',
       '约束规则：',
       '- summary 使用简体中文简洁总结本次拟变更内容，可使用基础 Markdown（加粗、列表），不要编造未识别到的成绩。',
       '- 如果照片中部分数字模糊或有疑问，请在 summary 中明确提醒老师核对。',
@@ -1639,109 +1632,372 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       prompt ? `老师指令：${prompt}` : '老师指令：请识别附件图片中的学生成绩信息并生成录入/修改提案。',
     ].join('\n\n');
 
-    const userParts: Array<Record<string, unknown>> = [{ text: contextPayloadText }];
+    const userContentParts: Array<Record<string, unknown>> = [
+      { type: 'text', text: contextPayloadText },
+    ];
     for (const img of parsedImages.images) {
-      userParts.push({
-        inlineData: {
-          mimeType: img.mimeType,
-          data: img.base64Data,
+      userContentParts.push({
+        type: 'image_url',
+        image_url: {
+          url: `data:${img.mimeType};base64,${img.base64Data}`,
         },
       });
     }
 
-    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const geminiPayload = {
-      systemInstruction: {
-        parts: [{ text: systemInstructionText }],
-      },
-      contents: [
-        {
-          role: 'user',
-          parts: userParts,
-        },
+    const openRouterPayload: Record<string, unknown> = {
+      model: OPENROUTER_MODEL,
+      stream: true,
+      messages: [
+        { role: 'system', content: systemInstructionText },
+        { role: 'user', content: userContentParts },
       ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: AI_PROPOSAL_RESPONSE_SCHEMA,
-        thinkingConfig: {
-          thinkingLevel,
-        },
-      },
+      reasoning: thinkingEnabled ? { enabled: true } : { enabled: false },
     };
 
-    let geminiRes: Response;
-    try {
-      geminiRes = await fetch(geminiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(geminiPayload),
-      });
-    } catch {
-      return jsonResponse({ error: '连接 Gemini 服务失败，请稍后重试' }, 502);
+    const requestOrigin = (() => {
+      try {
+        return new URL(request.url).origin;
+      } catch {
+        return '';
+      }
+    })();
+
+    const openRouterHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      'X-Title': 'Jianji Gradebook',
+    };
+    if (requestOrigin) {
+      openRouterHeaders['HTTP-Referer'] = requestOrigin;
     }
 
-    if (!geminiRes.ok) {
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetch(OPENROUTER_API_URL, {
+        method: 'POST',
+        headers: openRouterHeaders,
+        body: JSON.stringify(openRouterPayload),
+      });
+    } catch {
+      return jsonResponse({ error: '连接 OpenRouter 服务失败，请稍后重试' }, 502);
+    }
+
+    if (!upstreamRes.ok) {
       let detail = '';
       try {
-        const errBody = (await geminiRes.json()) as { error?: { message?: string } };
-        detail = errBody?.error?.message?.trim().slice(0, 200) ?? '';
+        const errBody = (await upstreamRes.json()) as {
+          error?: { message?: string } | string;
+        };
+        if (typeof errBody?.error === 'string') {
+          detail = errBody.error.trim().slice(0, 200);
+        } else {
+          detail = errBody?.error?.message?.trim().slice(0, 200) ?? '';
+        }
       } catch {
         detail = '';
       }
       return jsonResponse(
-        { error: detail ? `Gemini 接口返回错误：${detail}` : `Gemini 接口返回错误（${geminiRes.status}）` },
-        502,
+        {
+          error: detail
+            ? `OpenRouter 接口返回错误：${detail}`
+            : `OpenRouter 接口返回错误（${upstreamRes.status}）`,
+        },
+        upstreamRes.status === 429 ? 429 : 502,
       );
     }
 
-    const geminiJson = (await geminiRes.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string; thought?: boolean }>;
-        };
-      }>;
+    const buildNormalizedProposal = (
+      rawContent: string,
+      reasoningText: string,
+      thinkingDurationMs: number,
+    ):
+      | {
+          ok: true;
+          summary: string;
+          actions: unknown[];
+          model: string;
+          reasoning?: string;
+          thinkingDurationSec?: number;
+        }
+      | { ok: false; error: string } => {
+      const cleanedReasoning = reasoningText.trim();
+      const parsed = extractJsonObjectFromText(rawContent);
+      if (!parsed) {
+        if (!rawContent.trim()) {
+          return { ok: false, error: 'AI 未返回有效内容，请重试' };
+        }
+        return { ok: false, error: 'AI 返回的 JSON 格式无法解析，请重试' };
+      }
+
+      const summary =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim().slice(0, 4000)
+          : '已生成变更提案，请核对后决定是否写入。';
+
+      const actions = normalizeProposedActions(
+        parsed.actions,
+        studentById,
+        studentIdByName,
+        quizById,
+        scoreLookup,
+        todayStr,
+      );
+
+      const durationSec =
+        cleanedReasoning && thinkingDurationMs > 0
+          ? Math.max(1, Math.round(thinkingDurationMs / 1000))
+          : undefined;
+
+      return {
+        ok: true,
+        summary,
+        actions,
+        model: OPENROUTER_MODEL,
+        ...(cleanedReasoning ? { reasoning: cleanedReasoning.slice(0, 24_000) } : {}),
+        ...(durationSec !== undefined ? { thinkingDurationSec: durationSec } : {}),
+      };
     };
 
-    const parts = geminiJson?.candidates?.[0]?.content?.parts ?? [];
-    const responseText = parts
-      .filter((p) => !p.thought && typeof p.text === 'string')
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim();
+    const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
 
-    if (!responseText) {
-      return jsonResponse({ error: 'Gemini 未返回有效内容，请重试' }, 502);
+    // Non-streaming JSON fallback (if upstream returns application/json directly)
+    if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
+      let jsonBody: Record<string, unknown>;
+      try {
+        jsonBody = (await upstreamRes.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: 'OpenRouter 响应格式无法解析，请重试' }, 502);
+      }
+      const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
+      const firstChoice =
+        choices[0] && typeof choices[0] === 'object'
+          ? (choices[0] as Record<string, unknown>)
+          : null;
+      const messageObj =
+        firstChoice?.message && typeof firstChoice.message === 'object'
+          ? (firstChoice.message as Record<string, unknown>)
+          : {};
+      const rawContentStr = extractOpenRouterMessageText(messageObj.content);
+      const rawReasoningStr = extractOpenRouterReasoningText(messageObj);
+      const { visibleText, thinkText } = splitInlineThinkTags(rawContentStr);
+      const mergedReasoning = [rawReasoningStr, thinkText].filter(Boolean).join('\n').trim();
+      const outcome = buildNormalizedProposal(visibleText, mergedReasoning, 0);
+      if (!outcome.ok) {
+        return jsonResponse({ error: outcome.error }, 502);
+      }
+      return jsonResponse(outcome);
     }
 
-    let parsedProposal: { summary?: unknown; actions?: unknown };
-    try {
-      parsedProposal = JSON.parse(responseText) as { summary?: unknown; actions?: unknown };
-    } catch {
-      return jsonResponse({ error: 'Gemini 返回的 JSON 格式无法解析，请重试' }, 502);
-    }
+    // Stream real SSE reasoning deltas -> thinking_done -> final validated proposal JSON
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const upstreamReader = upstreamRes.body.getReader();
 
-    const summary =
-      typeof parsedProposal.summary === 'string' && parsedProposal.summary.trim()
-        ? parsedProposal.summary.trim().slice(0, 4000)
-        : '已生成变更提案，请核对后决定是否写入。';
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const sendEvent = (event: string, data: unknown) => {
+          controller.enqueue(
+            encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+          );
+        };
 
-    const actions = normalizeProposedActions(
-      parsedProposal.actions,
-      studentById,
-      studentIdByName,
-      quizById,
-      scoreLookup,
-      todayStr,
-    );
+        let sseBuffer = '';
+        let fullContent = '';
+        let fullReasoning = '';
+        let thinkingStartMs: number | null = null;
+        let thinkingEndMs: number | null = null;
+        let thinkingDoneSent = false;
+        let streamErrorMsg: string | null = null;
 
-    return jsonResponse({
-      ok: true,
-      summary,
-      actions,
-      model,
+        // Stateful splitter for inline <think>...</think> blocks emitted inside content deltas
+        let insideThinkTag = false;
+        let tagCarry = '';
+
+        const emitReasoning = (chunk: string) => {
+          if (!chunk) return;
+          if (thinkingStartMs === null) {
+            thinkingStartMs = Date.now();
+          }
+          fullReasoning += chunk;
+          sendEvent('reasoning', { delta: chunk });
+        };
+
+        const markThinkingDone = () => {
+          if (thinkingDoneSent || thinkingStartMs === null) return;
+          thinkingDoneSent = true;
+          thinkingEndMs = Date.now();
+          sendEvent('thinking_done', {
+            durationMs: Math.max(0, thinkingEndMs - thinkingStartMs),
+          });
+        };
+
+        const processContentChunk = (rawChunk: string, flushAll = false) => {
+          let input = tagCarry + rawChunk;
+          tagCarry = '';
+
+          while (input.length > 0) {
+            if (insideThinkTag) {
+              const closeIdx = input.indexOf('</think>');
+              if (closeIdx !== -1) {
+                emitReasoning(input.slice(0, closeIdx));
+                insideThinkTag = false;
+                input = input.slice(closeIdx + 8);
+                continue;
+              }
+              if (!flushAll) {
+                const tailKeep = findPartialTagSuffixLength(input, '</think>');
+                if (tailKeep > 0) {
+                  emitReasoning(input.slice(0, input.length - tailKeep));
+                  tagCarry = input.slice(input.length - tailKeep);
+                  return;
+                }
+              }
+              emitReasoning(input);
+              return;
+            } else {
+              const openIdx = input.indexOf('<think>');
+              if (openIdx !== -1) {
+                const before = input.slice(0, openIdx);
+                if (before.trim()) {
+                  markThinkingDone();
+                }
+                fullContent += before;
+                insideThinkTag = true;
+                input = input.slice(openIdx + 7);
+                continue;
+              }
+              if (!flushAll) {
+                const tailKeep = findPartialTagSuffixLength(input, '<think>');
+                if (tailKeep > 0) {
+                  const safe = input.slice(0, input.length - tailKeep);
+                  if (safe.trim()) {
+                    markThinkingDone();
+                  }
+                  fullContent += safe;
+                  tagCarry = input.slice(input.length - tailKeep);
+                  return;
+                }
+              }
+              if (input.trim()) {
+                markThinkingDone();
+              }
+              fullContent += input;
+              return;
+            }
+          }
+        };
+
+        const processUpstreamLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith(':')) return;
+          if (!trimmed.startsWith('data:')) return;
+          const payloadStr = trimmed.slice(5).trim();
+          if (!payloadStr || payloadStr === '[DONE]') return;
+
+          let parsedChunk: Record<string, unknown>;
+          try {
+            parsedChunk = JSON.parse(payloadStr) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (parsedChunk.error) {
+            const errVal = parsedChunk.error;
+            if (typeof errVal === 'string') {
+              streamErrorMsg = errVal.trim().slice(0, 200);
+            } else if (typeof errVal === 'object' && errVal !== null) {
+              const msg = (errVal as { message?: unknown }).message;
+              streamErrorMsg =
+                typeof msg === 'string' ? msg.trim().slice(0, 200) : 'OpenRouter 流式返回错误';
+            } else {
+              streamErrorMsg = 'OpenRouter 流式返回错误';
+            }
+            return;
+          }
+
+          const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
+          const first =
+            choices[0] && typeof choices[0] === 'object'
+              ? (choices[0] as Record<string, unknown>)
+              : null;
+          if (!first) return;
+
+          const delta =
+            first.delta && typeof first.delta === 'object'
+              ? (first.delta as Record<string, unknown>)
+              : null;
+          if (!delta) return;
+
+          const reasoningDelta = extractOpenRouterReasoningText(delta);
+          if (reasoningDelta) {
+            emitReasoning(reasoningDelta);
+          }
+
+          const contentDelta = extractOpenRouterMessageText(delta.content);
+          if (contentDelta) {
+            processContentChunk(contentDelta, false);
+          }
+        };
+
+        try {
+          while (true) {
+            const { value, done } = await upstreamReader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            const lines = sseBuffer.split(/\r?\n/);
+            sseBuffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processUpstreamLine(line);
+              if (streamErrorMsg) break;
+            }
+            if (streamErrorMsg) break;
+          }
+
+          if (!streamErrorMsg) {
+            const tail = sseBuffer + decoder.decode();
+            if (tail.trim()) {
+              for (const line of tail.split(/\r?\n/)) {
+                processUpstreamLine(line);
+              }
+            }
+            processContentChunk('', true);
+            markThinkingDone();
+          }
+
+          if (streamErrorMsg) {
+            sendEvent('error', { error: streamErrorMsg, status: 502 });
+          } else {
+            const durationMs =
+              thinkingStartMs !== null
+                ? Math.max(0, (thinkingEndMs ?? Date.now()) - thinkingStartMs)
+                : 0;
+            const outcome = buildNormalizedProposal(fullContent, fullReasoning, durationMs);
+            if (!outcome.ok) {
+              sendEvent('error', { error: outcome.error, status: 502 });
+            } else {
+              sendEvent('result', outcome);
+            }
+          }
+        } catch {
+          sendEvent('error', { error: '读取 AI 流式响应失败，请重试', status: 502 });
+        } finally {
+          try {
+            upstreamReader.releaseLock();
+          } catch {
+            // Ignore
+          }
+          controller.close();
+        }
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, private',
+        'X-Accel-Buffering': 'no',
+      },
     });
   }
 
@@ -2107,62 +2363,124 @@ const AI_MAX_ACTIONS = 500;
 const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
-const AI_PROPOSAL_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    summary: { type: 'STRING' },
-    actions: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          type: {
-            type: 'STRING',
-            enum: [
-              'add_student',
-              'rename_student',
-              'create_quiz',
-              'update_quiz',
-              'upsert_score',
-              'delete_score',
-            ],
-          },
-          name: { type: 'STRING', nullable: true },
-          studentId: { type: 'STRING', nullable: true },
-          tempStudentName: { type: 'STRING', nullable: true },
-          oldName: { type: 'STRING', nullable: true },
-          newName: { type: 'STRING', nullable: true },
-          quizId: { type: 'STRING', nullable: true },
-          tempQuizKey: { type: 'STRING', nullable: true },
-          title: { type: 'STRING', nullable: true },
-          quizDate: { type: 'STRING', nullable: true },
-          maxScore: { type: 'NUMBER', nullable: true },
-          studentName: { type: 'STRING', nullable: true },
-          quizTitle: { type: 'STRING', nullable: true },
-          oldScore: { type: 'NUMBER', nullable: true },
-          newScore: { type: 'NUMBER', nullable: true },
-        },
-        required: ['type'],
-      },
-    },
-  },
-  required: ['summary', 'actions'],
-};
+const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const OPENROUTER_MODEL = 'google/gemma-4-31b-it:free';
 
-function parseThinkingLevel(raw: unknown): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH' {
-  if (typeof raw === 'string') {
-    const upper = raw.trim().toUpperCase();
-    if (
-      upper === 'MINIMAL' ||
-      upper === 'LOW' ||
-      upper === 'MEDIUM' ||
-      upper === 'HIGH' ||
-      upper === 'XHIGH'
-    ) {
-      return upper;
+function extractOpenRouterMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
+function extractOpenRouterReasoningText(obj: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  if (typeof obj.reasoning === 'string' && obj.reasoning) {
+    chunks.push(obj.reasoning);
+  }
+  if (typeof obj.reasoning_content === 'string' && obj.reasoning_content) {
+    chunks.push(obj.reasoning_content);
+  }
+  if (Array.isArray(obj.reasoning_details)) {
+    for (const detail of obj.reasoning_details) {
+      if (!detail || typeof detail !== 'object') continue;
+      const item = detail as Record<string, unknown>;
+      if (typeof item.text === 'string' && item.text) {
+        chunks.push(item.text);
+      } else if (typeof item.summary === 'string' && item.summary) {
+        chunks.push(item.summary);
+      }
     }
   }
-  return 'LOW';
+  return chunks.join('');
+}
+
+function findPartialTagSuffixLength(input: string, tag: string): number {
+  const maxCheck = Math.min(input.length, tag.length - 1);
+  for (let len = maxCheck; len > 0; len--) {
+    if (input.endsWith(tag.slice(0, len))) {
+      return len;
+    }
+  }
+  return 0;
+}
+
+function splitInlineThinkTags(raw: string): { visibleText: string; thinkText: string } {
+  const thinkParts: string[] = [];
+  const visibleText = raw.replace(/<think>([\s\S]*?)<\/think>/g, (_m, inner: string) => {
+    if (inner.trim()) thinkParts.push(inner.trim());
+    return '';
+  });
+  return {
+    visibleText,
+    thinkText: thinkParts.join('\n'),
+  };
+}
+
+function extractJsonObjectFromText(raw: string): { summary?: unknown; actions?: unknown } | null {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  const cleaned = withoutThink
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleaned) return null;
+
+  const tryParse = (candidate: string): { summary?: unknown; actions?: unknown } | null => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as { summary?: unknown; actions?: unknown };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(cleaned);
+  if (direct) return direct;
+
+  const start = cleaned.indexOf('{');
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return tryParse(cleaned.slice(start, i + 1));
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function parseFlexiblePositiveIntId(raw: unknown): number | null {

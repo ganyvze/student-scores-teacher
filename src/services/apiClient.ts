@@ -2,7 +2,6 @@ import type {
   AiAction,
   AiApplyResponse,
   AiProposalResponse,
-  AiThinkingLevel,
   Quiz,
   Student,
 } from '../types/gradebook';
@@ -267,15 +266,123 @@ export async function fetchParentAppUrlApi(): Promise<{ ok: boolean; parentAppUr
   return apiRequest('/api/settings/parent-url', { method: 'GET' });
 }
 
-export async function proposeAiEditsApi(input: {
-  prompt: string;
-  images: Array<{ mimeType: string; base64Data: string }>;
-  thinkingLevel: AiThinkingLevel;
-}): Promise<AiProposalResponse> {
-  return apiRequest<AiProposalResponse>('/api/ai/propose-edits', {
+export interface AiStreamCallbacks {
+  onReasoningDelta?: (delta: string) => void;
+  onThinkingDone?: (durationMs: number) => void;
+}
+
+export async function proposeAiEditsStreamApi(
+  input: {
+    prompt: string;
+    images: Array<{ mimeType: string; base64Data: string }>;
+    thinkingEnabled: boolean;
+  },
+  callbacks: AiStreamCallbacks = {},
+): Promise<AiProposalResponse> {
+  const response = await fetch('/api/ai/propose-edits', {
     method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+      'X-Requested-With': 'fetch',
+    },
+    credentials: 'same-origin',
     body: JSON.stringify(input),
   });
+
+  if (!response.ok) {
+    const data = await parseJsonSafe<{ error?: string }>(response);
+    throw new ApiError(data?.error || `请求失败（${response.status}）`, response.status);
+  }
+
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (!contentType.includes('text/event-stream')) {
+    const data = await parseJsonSafe<AiProposalResponse & { error?: string }>(response);
+    if (!data || !data.ok) {
+      throw new ApiError(data?.error || '服务器返回格式异常', response.status);
+    }
+    return data;
+  }
+
+  if (!response.body) {
+    throw new ApiError('服务器未返回流式数据', 502);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: AiProposalResponse | null = null;
+
+  const processEventBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = 'message';
+    const dataLines: string[] = [];
+
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\n').trim();
+    if (!rawData || rawData === '[DONE]') return;
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawData) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (eventName === 'reasoning') {
+      const delta = typeof payload.delta === 'string' ? payload.delta : '';
+      if (delta) callbacks.onReasoningDelta?.(delta);
+    } else if (eventName === 'thinking_done') {
+      const durationMs = typeof payload.durationMs === 'number' ? payload.durationMs : 0;
+      callbacks.onThinkingDone?.(durationMs);
+    } else if (eventName === 'error') {
+      const msg =
+        typeof payload.error === 'string' && payload.error.trim()
+          ? payload.error.trim()
+          : 'AI 服务返回错误，请重试';
+      const status = typeof payload.status === 'number' ? payload.status : 502;
+      throw new ApiError(msg, status);
+    } else if (eventName === 'result') {
+      finalResult = payload as unknown as AiProposalResponse;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        if (block.trim()) processEventBlock(block);
+      }
+    }
+    const tail = buffer + decoder.decode();
+    if (tail.trim()) {
+      processEventBlock(tail);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore already released stream reader
+    }
+  }
+
+  if (!finalResult) {
+    throw new ApiError('AI 响应意外中断，请重试', 502);
+  }
+  return finalResult;
 }
 
 export async function applyAiEditsApi(actions: AiAction[]): Promise<AiApplyResponse> {

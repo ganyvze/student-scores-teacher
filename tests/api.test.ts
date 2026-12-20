@@ -1027,7 +1027,7 @@ test('QR token AES-GCM encryption, parent URL settings, non-mutating view, lazy 
   assert.equal(stu1.parent_code_hash, await hashParentCode(stu1.parent_code_salt!, resetJson.code));
 });
 
-test('AI mode enforces teacher role, omits sampling params in Gemini call, stays read-only on propose, and applies batch atomically', async () => {
+test('AI mode enforces teacher role, streams OpenRouter reasoning with hardcoded model, stays read-only on propose, and applies batch atomically', async () => {
   const { db, tables } = createMockD1({
     initialStudents: [
       {
@@ -1073,8 +1073,7 @@ test('AI mode enforces teacher role, omits sampling params in Gemini call, stays
   const env: Env = {
     DB: db,
     ACCESS_PASSWORD: 'teacher-password-2026',
-    GEMINI_API_KEY: 'test-gemini-key',
-    GEMINI_MODEL: 'gemini-3.5-flash-preview',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
   };
   const teacherToken = await createSessionToken(env);
   const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
@@ -1117,116 +1116,150 @@ test('AI mode enforces teacher role, omits sampling params in Gemini call, stays
   });
   assert.equal(noRoleRes.status, 401);
 
-  // 2. Missing GEMINI_API_KEY or GEMINI_MODEL returns 503 (never fabricates fake AI output)
+  // 2. Missing OPENROUTER_API_KEY returns 503 (never fabricates fake AI output)
   const missingKeyRes = await onRequest({
     request: new Request('https://example.pages.dev/api/ai/propose-edits', {
       method: 'POST',
       headers: { ...teacherCookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt: '修改林思雨成绩' }),
     }),
-    env: { ...env, GEMINI_API_KEY: '' },
+    env: { ...env, OPENROUTER_API_KEY: '' },
   });
   assert.equal(missingKeyRes.status, 503);
 
-  const missingModelRes = await onRequest({
-    request: new Request('https://example.pages.dev/api/ai/propose-edits', {
-      method: 'POST',
-      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: '修改林思雨成绩' }),
-    }),
-    env: { ...env, GEMINI_MODEL: '' },
-  });
-  assert.equal(missingModelRes.status, 503);
-
-  // 3. Intercept Gemini REST API call to assert exact URL, header, thinkingConfig, and NO sampling params
+  // 3. Intercept OpenRouter SSE stream and verify hardcoded model google/gemma-4-31b-it:free (ignoring GEMINI_MODEL)
   const originalFetch = globalThis.fetch;
   let capturedUrl = '';
-  let capturedApiKey = '';
+  let capturedAuth = '';
   let capturedBodyJson = '';
+
+  const proposalContentJson = JSON.stringify({
+    summary: '拟将**林思雨**成绩从 85 改为 96，并新增学生陈明及第2次测验。',
+    actions: [
+      { type: 'add_student', name: '  陈明  ' },
+      {
+        type: 'create_quiz',
+        tempQuizKey: 'q_new',
+        title: '第2次测验',
+        quizDate: '2026-10-15',
+        maxScore: 120,
+      },
+      {
+        type: 'upsert_score',
+        studentId: '1',
+        quizId: '10',
+        studentName: '林思雨',
+        quizTitle: '第1次测验',
+        oldScore: 999, // intentionally wrong; server must overwrite with authoritative 85
+        newScore: 96,
+      },
+      {
+        type: 'upsert_score',
+        tempStudentName: '陈明',
+        tempQuizKey: 'q_new',
+        studentName: '陈明',
+        quizTitle: '第2次测验',
+        newScore: 115,
+      },
+      {
+        type: 'delete_score',
+        studentId: '2',
+        quizId: '10',
+        studentName: '张子涵',
+        quizTitle: '第1次测验',
+      },
+      {
+        type: 'drop_table_sql', // unknown action must be stripped
+      },
+    ],
+  });
 
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     capturedUrl = String(input);
-    capturedApiKey = new Headers(init?.headers).get('x-goog-api-key') ?? '';
+    capturedAuth = new Headers(init?.headers).get('authorization') ?? '';
     capturedBodyJson = String(init?.body ?? '{}');
-    return new Response(
-      JSON.stringify({
-        candidates: [
-          {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    summary: '拟将**林思雨**成绩从 85 改为 96，并新增学生陈明及第2次测验。',
-                    actions: [
-                      { type: 'add_student', name: '  陈明  ' },
-                      {
-                        type: 'create_quiz',
-                        tempQuizKey: 'q_new',
-                        title: '第2次测验',
-                        quizDate: '2026-10-15',
-                        maxScore: 120,
-                      },
-                      {
-                        type: 'upsert_score',
-                        studentId: '1',
-                        quizId: '10',
-                        studentName: '林思雨',
-                        quizTitle: '第1次测验',
-                        oldScore: 999, // intentionally wrong; server must overwrite with authoritative 85
-                        newScore: 96,
-                      },
-                      {
-                        type: 'upsert_score',
-                        tempStudentName: '陈明',
-                        tempQuizKey: 'q_new',
-                        studentName: '陈明',
-                        quizTitle: '第2次测验',
-                        newScore: 115,
-                      },
-                      {
-                        type: 'delete_score',
-                        studentId: '2',
-                        quizId: '10',
-                        studentName: '张子涵',
-                        quizTitle: '第1次测验',
-                      },
-                      {
-                        type: 'drop_table_sql', // unknown action must be stripped
-                      },
-                    ],
-                  }),
-                },
-              ],
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    );
+
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      `data: ${JSON.stringify({ choices: [{ delta: { reasoning: '先核对学生 ID 和已有分数，' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '再生成受控变更列表。' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '```json\n' + proposalContentJson + '\n```' } }] })}\n\n`,
+      `data: [DONE]\n\n`,
+    ];
+
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+
+    return new Response(bodyStream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
   };
 
   let proposedActions: unknown[] = [];
+  let emittedEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
   try {
+    const envWithLegacyModel = {
+      ...env,
+      GEMINI_MODEL: 'should-be-ignored-model',
+    } as Env;
+
     const proposeRes = await onRequest({
       request: new Request('https://example.pages.dev/api/ai/propose-edits', {
         method: 'POST',
         headers: { ...teacherCookie, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: '帮我更新成绩并录入新测验',
-          thinkingLevel: 'XHIGH',
+          thinkingEnabled: true,
           images: [],
         }),
       }),
-      env,
+      env: envWithLegacyModel,
     });
     assert.equal(proposeRes.status, 200);
     assert.equal(proposeRes.headers.get('cache-control'), 'no-store, private');
-    const proposeJson = (await proposeRes.json()) as {
+    assert.ok((proposeRes.headers.get('content-type') ?? '').includes('text/event-stream'));
+
+    const rawSse = await proposeRes.text();
+    emittedEvents = rawSse
+      .trim()
+      .split(/\n\n+/)
+      .map((block) => {
+        const lines = block.split('\n');
+        const eventLine = lines.find((l) => l.startsWith('event:')) ?? 'event: message';
+        const dataLine = lines.find((l) => l.startsWith('data:')) ?? 'data: {}';
+        return {
+          event: eventLine.slice(6).trim(),
+          data: JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>,
+        };
+      });
+
+    const reasoningEvents = emittedEvents.filter((e) => e.event === 'reasoning');
+    assert.equal(reasoningEvents.length, 2);
+    assert.equal(
+      reasoningEvents.map((e) => String(e.data.delta ?? '')).join(''),
+      '先核对学生 ID 和已有分数，再生成受控变更列表。',
+    );
+    assert.ok(emittedEvents.some((e) => e.event === 'thinking_done'));
+
+    const resultEvent = emittedEvents.find((e) => e.event === 'result');
+    assert.ok(resultEvent);
+    const proposeJson = resultEvent.data as {
       ok: boolean;
       summary: string;
+      model: string;
+      reasoning: string;
       actions: Array<Record<string, unknown>>;
     };
     assert.equal(proposeJson.ok, true);
+    assert.equal(proposeJson.model, 'google/gemma-4-31b-it:free');
+    assert.equal(proposeJson.reasoning, '先核对学生 ID 和已有分数，再生成受控变更列表。');
     assert.equal(proposeJson.actions.length, 5);
     assert.equal(proposeJson.actions[0].name, '陈明');
     assert.equal(proposeJson.actions[2].oldScore, 85); // authoritative from D1
@@ -1236,22 +1269,43 @@ test('AI mode enforces teacher role, omits sampling params in Gemini call, stays
     globalThis.fetch = originalFetch;
   }
 
-  assert.equal(
-    capturedUrl,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-preview:generateContent',
-  );
-  assert.equal(capturedApiKey, 'test-gemini-key');
+  assert.equal(capturedUrl, 'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(capturedAuth, 'Bearer test-openrouter-key');
   const parsedCapturedBody = JSON.parse(capturedBodyJson) as Record<string, unknown>;
-  const genConfig = (parsedCapturedBody.generationConfig ?? {}) as Record<string, unknown>;
-  assert.equal(genConfig.responseMimeType, 'application/json');
-  assert.ok(genConfig.responseSchema);
-  assert.deepEqual(genConfig.thinkingConfig, { thinkingLevel: 'XHIGH' });
-  // Ensure forbidden sampling params are strictly absent
-  assert.equal('temperature' in genConfig, false);
-  assert.equal('topP' in genConfig, false);
-  assert.equal('topK' in genConfig, false);
-  assert.equal('frequencyPenalty' in genConfig, false);
-  assert.equal('presencePenalty' in genConfig, false);
+  assert.equal(parsedCapturedBody.model, 'google/gemma-4-31b-it:free');
+  assert.equal(parsedCapturedBody.stream, true);
+  assert.deepEqual(parsedCapturedBody.reasoning, { enabled: true });
+
+  // Verify thinkingEnabled: false sends reasoning: { enabled: false }
+  let capturedOffBody = '';
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedOffBody = String(init?.body ?? '{}');
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ summary: '无改动', actions: [] }) } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+  try {
+    const offRes = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '查询总览',
+          thinkingEnabled: false,
+          images: [],
+        }),
+      }),
+      env,
+    });
+    assert.equal(offRes.status, 200);
+    const parsedOff = JSON.parse(capturedOffBody) as Record<string, unknown>;
+    assert.deepEqual(parsedOff.reasoning, { enabled: false });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 
   // Confirm propose-edits performed ZERO writes to D1
   assert.equal(tables.students.length, 2);
