@@ -2335,8 +2335,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: parsedImages.error }, 400);
     }
 
-    if (!prompt && parsedImages.images.length === 0) {
-      return jsonResponse({ error: '请输入修改指令或上传图片' }, 400);
+    if (!prompt) {
+      return jsonResponse(
+        {
+          error:
+            parsedImages.images.length > 0
+              ? '请同时输入修改指令后再发送图片'
+              : '请输入修改指令',
+        },
+        400,
+      );
     }
 
     const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
@@ -2354,14 +2362,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         .all<{ id: number; title: string; quiz_date: string; max_score: number }>(),
       db
         .prepare(
-          `SELECT sc.student_id, sc.quiz_id, sc.score
+          `SELECT sc.student_id, sc.quiz_id, sc.score, sc.cell_color
            FROM scores sc
            INNER JOIN quizzes q ON q.id = sc.quiz_id
            INNER JOIN students st ON st.id = sc.student_id
            WHERE q.class_id = ? AND st.class_id = ?`,
         )
         .bind(classId, classId)
-        .all<{ student_id: number; quiz_id: number; score: number | null }>(),
+        .all<{ student_id: number; quiz_id: number; score: number | null; cell_color: string | null }>(),
     ]);
 
     const studentsList = (studentsRes.results ?? []).map((r) => ({
@@ -2391,24 +2399,36 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       });
     }
 
-    const scoresList = (scoresRes.results ?? [])
-      .filter(
-        (r) =>
-          r.score !== null &&
-          r.score !== undefined &&
-          Number.isFinite(Number(r.score)) &&
-          studentById.has(String(r.student_id)) &&
-          quizById.has(String(r.quiz_id)),
-      )
-      .map((r) => ({
+    const scoreLookup = new Map<string, number>();
+    const cellColorLookup = new Map<string, string>();
+    const scoresList: Array<{
+      studentId: number;
+      quizId: number;
+      score: number | null;
+      cellColor?: string;
+    }> = [];
+
+    for (const r of scoresRes.results ?? []) {
+      const sidKey = String(r.student_id);
+      const qidKey = String(r.quiz_id);
+      if (!studentById.has(sidKey) || !quizById.has(qidKey)) continue;
+      const hasScore =
+        r.score !== null && r.score !== undefined && Number.isFinite(Number(r.score));
+      const cleanColor = normalizeCellColor(r.cell_color);
+      if (!hasScore && !cleanColor) continue;
+      const numericScore = hasScore ? Number(r.score) : null;
+      if (numericScore !== null) {
+        scoreLookup.set(`${sidKey}:${qidKey}`, numericScore);
+      }
+      if (cleanColor) {
+        cellColorLookup.set(`${sidKey}:${qidKey}`, cleanColor);
+      }
+      scoresList.push({
         studentId: Number(r.student_id),
         quizId: Number(r.quiz_id),
-        score: Number(r.score),
-      }));
-
-    const scoreLookup = new Map<string, number>();
-    for (const sc of scoresList) {
-      scoreLookup.set(`${sc.studentId}:${sc.quizId}`, sc.score);
+        score: numericScore,
+        ...(cleanColor ? { cellColor: cleanColor } : {}),
+      });
     }
 
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -2416,8 +2436,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       '你是「小测成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
       '最终输出必须是合法的 JSON 对象（不要用 Markdown 代码块包裹，不要在 JSON 前后输出额外说明文字），格式为：{"summary": "...", "actions": [...]}。',
       '严禁返回任何 SQL 语句或解释性代码。',
-      '班级隔离规则：你当前仅能读取并操作「当前所在班级」内的学生、测验与成绩数据，无法访问或修改其他任何班级的数据。',
-      '你只能使用以下 8 种受控 action.type：',
+      '班级隔离规则：你当前仅能读取并操作「当前所在班级」内的学生、测验、成绩与表格颜色数据，无法访问或修改其他任何班级的数据。',
+      '你只能使用以下 9 种受控 action.type：',
       '1. add_student: {"type":"add_student","name":"学生姓名"}（去除首尾空格，若已存在于 students 则不要重复添加）。',
       '2. rename_student: {"type":"rename_student","studentId":"ID","oldName":"原姓名","newName":"新姓名"}。',
       '3. delete_student: {"type":"delete_student","studentId":"ID","studentName":"学生姓名"}（删除该学生及其全部测验成绩，仅在老师明确要求删除学生时使用）。',
@@ -2426,13 +2446,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       '6. delete_quiz: {"type":"delete_quiz","quizId":"ID","quizTitle":"小测名称","quizDate":"YYYY-MM-DD"}（删除该次测验及该次测验的所有学生成绩，仅在老师明确要求删除测验/小测/考试时使用）。',
       '7. upsert_score: {"type":"upsert_score","studentId":"ID或null","tempStudentName":"新学生名或null","quizId":"ID或null","tempQuizKey":"新建小测key或null","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null,"newScore":新分数或null}（newScore 为 null 表示缺考）。',
       '8. delete_score: {"type":"delete_score","studentId":"ID","quizId":"ID","studentName":"学生名","quizTitle":"小测名","oldScore":原分数或null}。',
+      '9. set_cell_color: {"type":"set_cell_color","studentId":"ID或null","tempStudentName":"新学生名或null","quizId":"ID或null","tempQuizKey":"新建小测key或null","studentName":"学生名","quizTitle":"小测名","oldColor":原颜色或null,"newColor":"rose|amber|emerald|sky|violet|slate|null"}（颜色对应：rose=红色、amber=黄色、emerald=绿色、sky=蓝色、violet=紫色、slate=灰色，null 表示清除颜色；支持单独给单元格标色/去色，也可与 upsert_score 配合使用）。',
       '约束规则：',
       '- summary 使用简体中文简洁总结本次拟变更内容，可使用基础 Markdown（加粗、列表），不要编造未识别到的成绩；涉及删除学生或测验时，在 summary 中明确提醒该学生或测验的关联成绩也将一并移除。',
-      '- 不要对同一个正在被删除的学生（delete_student）或测验（delete_quiz）同时生成改名、更新或改分操作。',
+      '- 不要对同一个正在被删除的学生（delete_student）或测验（delete_quiz）同时生成改名、更新、改分或改色操作。',
       '- 如果照片中部分数字模糊或有疑问，请在 summary 中明确提醒老师核对。',
       '- 如果老师的指令只是提问或无需改动数据，请返回 actions: [] 并在 summary 中回答。',
-      '- 如果附带了历史对话记录，请结合上下文理解老师的连续追问或补充修改，但所有学生 ID、测验 ID 与当前分数一律以最新一条用户消息中的「当前数据库快照」为准。',
-      '- 严格比对上下文中的现有学生 ID、小测 ID 和已有成绩，避免重复建表或覆盖未提及的记录。',
+      '- 如果附带了历史对话记录，请结合上下文理解老师的连续追问或补充修改，但所有学生 ID、测验 ID、当前分数与单元格颜色一律以最新一条用户消息中的「当前数据库快照」为准。',
+      '- 严格比对上下文中的现有学生 ID、小测 ID 和已有成绩/颜色，避免重复建表或覆盖未提及的记录。',
     ].join('\n');
 
     const contextPayloadText = [
@@ -2445,9 +2466,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         quizzes: quizzesList,
         scores: scoresList,
       }),
-      prompt ? `老师指令：${prompt}` : '老师指令：请识别附件图片中的学生成绩信息并生成录入/修改提案。',
+      `老师指令：${prompt}`,
     ].join('\n\n');
 
+    const hasImages = parsedImages.images.length > 0;
     const userContentParts: Array<Record<string, unknown>> = [
       { type: 'text', text: contextPayloadText },
     ];
@@ -2460,15 +2482,30 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       });
     }
 
-    const openRouterPayload: Record<string, unknown> = {
-      model: OPENROUTER_MODEL,
-      stream: true,
-      messages: [
-        { role: 'system', content: systemInstructionText },
-        ...sanitizedHistory,
-        { role: 'user', content: userContentParts },
-      ],
-      reasoning: { effort: thinkingLevel },
+    const baseMessages = [
+      { role: 'system', content: systemInstructionText },
+      ...sanitizedHistory,
+      { role: 'user', content: userContentParts },
+    ];
+
+    const buildOpenRouterPayload = (opts: {
+      model: string;
+      models?: readonly string[];
+      includeReasoningParam: boolean;
+    }): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {
+        model: opts.model,
+        stream: true,
+        messages: baseMessages,
+        provider: { allow_fallbacks: true },
+      };
+      if (opts.models && opts.models.length > 0) {
+        payload.models = [...opts.models];
+      }
+      if (opts.includeReasoningParam) {
+        payload.reasoning = { effort: thinkingLevel };
+      }
+      return payload;
     };
 
     const requestOrigin = (() => {
@@ -2488,45 +2525,127 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       openRouterHeaders['HTTP-Referer'] = requestOrigin;
     }
 
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(OPENROUTER_API_URL, {
-        method: 'POST',
-        headers: openRouterHeaders,
-        body: JSON.stringify(openRouterPayload),
-      });
-    } catch {
+    const primaryPayload = buildOpenRouterPayload({
+      model: OPENROUTER_MODEL,
+      models: hasImages ? OPENROUTER_IMAGE_MODELS : undefined,
+      includeReasoningParam: true,
+    });
+
+    const sendOpenRouterRequest = async (
+      payload: Record<string, unknown>,
+    ): Promise<Response | null> => {
+      try {
+        return await fetch(OPENROUTER_API_URL, {
+          method: 'POST',
+          headers: openRouterHeaders,
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    const buildRetryPayload = (
+      errorInfo: OpenRouterErrorInfo,
+      hadReasoningParam: boolean,
+      usedFallbackModel: boolean,
+      httpStatus?: number,
+    ): { payload: Record<string, unknown>; model: string; hasReasoning: boolean; isFallback: boolean } | null => {
+      if (httpStatus === 401 || httpStatus === 403 || errorInfo.code === 401 || errorInfo.code === 403) {
+        return null;
+      }
+      if (errorInfo.shouldRetryWithoutReasoning && hadReasoningParam) {
+        const retryModel = usedFallbackModel ? OPENROUTER_IMAGE_FALLBACK_PRIMARY : OPENROUTER_MODEL;
+        const retryModels = hasImages
+          ? usedFallbackModel
+            ? OPENROUTER_IMAGE_FALLBACK_CHAIN
+            : OPENROUTER_IMAGE_MODELS
+          : undefined;
+        return {
+          payload: buildOpenRouterPayload({
+            model: retryModel,
+            models: retryModels,
+            includeReasoningParam: false,
+          }),
+          model: retryModel,
+          hasReasoning: false,
+          isFallback: usedFallbackModel,
+        };
+      }
+      if (hasImages && !usedFallbackModel && errorInfo.isProviderFailure) {
+        return {
+          payload: buildOpenRouterPayload({
+            model: OPENROUTER_IMAGE_FALLBACK_PRIMARY,
+            models: OPENROUTER_IMAGE_FALLBACK_CHAIN,
+            includeReasoningParam: hadReasoningParam,
+          }),
+          model: OPENROUTER_IMAGE_FALLBACK_PRIMARY,
+          hasReasoning: hadReasoningParam,
+          isFallback: true,
+        };
+      }
+      return null;
+    };
+
+    let activeModel = OPENROUTER_MODEL;
+    let activeHasReasoning = true;
+    let usedFallbackModel = false;
+    let retryUsed = false;
+
+    let upstreamRes = await sendOpenRouterRequest(primaryPayload);
+    if (!upstreamRes) {
       return jsonResponse({ error: '连接 OpenRouter 服务失败，请稍后重试' }, 502);
     }
 
     if (!upstreamRes.ok) {
-      let detail = '';
+      let errInfo = extractOpenRouterErrorInfo(null, `HTTP ${upstreamRes.status}`);
       try {
-        const errBody = (await upstreamRes.json()) as {
-          error?: { message?: string } | string;
-        };
-        if (typeof errBody?.error === 'string') {
-          detail = errBody.error.trim().slice(0, 200);
-        } else {
-          detail = errBody?.error?.message?.trim().slice(0, 200) ?? '';
-        }
+        const errBody = (await upstreamRes.json()) as { error?: unknown };
+        errInfo = extractOpenRouterErrorInfo(errBody?.error, `HTTP ${upstreamRes.status}`);
       } catch {
-        detail = '';
+        // Keep HTTP status fallback
       }
-      return jsonResponse(
-        {
-          error: detail
-            ? `OpenRouter 接口返回错误：${detail}`
-            : `OpenRouter 接口返回错误（${upstreamRes.status}）`,
-        },
-        upstreamRes.status === 429 ? 429 : 502,
-      );
+
+      const retrySpec = !retryUsed
+        ? buildRetryPayload(errInfo, activeHasReasoning, usedFallbackModel, upstreamRes.status)
+        : null;
+      if (retrySpec) {
+        retryUsed = true;
+        const retryRes = await sendOpenRouterRequest(retrySpec.payload);
+        if (retryRes) {
+          upstreamRes = retryRes;
+          activeModel = retrySpec.model;
+          activeHasReasoning = retrySpec.hasReasoning;
+          usedFallbackModel = retrySpec.isFallback;
+        }
+      }
+
+      if (!upstreamRes.ok) {
+        let finalErrInfo = errInfo;
+        if (retryUsed) {
+          try {
+            const errBody = (await upstreamRes.json()) as { error?: unknown };
+            finalErrInfo = extractOpenRouterErrorInfo(errBody?.error, `HTTP ${upstreamRes.status}`);
+          } catch {
+            finalErrInfo = extractOpenRouterErrorInfo(null, `HTTP ${upstreamRes.status}`);
+          }
+        }
+        return jsonResponse(
+          {
+            error: finalErrInfo.displayMessage
+              ? `OpenRouter 接口返回错误：${finalErrInfo.displayMessage}`
+              : `OpenRouter 接口返回错误（${upstreamRes.status}）`,
+          },
+          upstreamRes.status === 429 || finalErrInfo.code === 429 ? 429 : 502,
+        );
+      }
     }
 
     const buildNormalizedProposal = (
       rawContent: string,
       reasoningText: string,
       thinkingDurationMs: number,
+      respondedModel?: string,
     ):
       | {
           ok: true;
@@ -2557,6 +2676,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         studentIdByName,
         quizById,
         scoreLookup,
+        cellColorLookup,
         todayStr,
       );
 
@@ -2569,21 +2689,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         ok: true,
         summary,
         actions,
-        model: OPENROUTER_MODEL,
+        model: respondedModel?.trim() || activeModel,
         ...(cleanedReasoning ? { reasoning: cleanedReasoning.slice(0, 24_000) } : {}),
         ...(durationSec !== undefined ? { thinkingDurationSec: durationSec } : {}),
       };
     };
 
-    const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
-
-    // Non-streaming JSON fallback (if upstream returns application/json directly)
-    if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
+    const handleNonStreamJson = async (
+      res: Response,
+      fallbackModelName: string,
+    ): Promise<
+      | { ok: true; outcome: Record<string, unknown> }
+      | { ok: false; errInfo: OpenRouterErrorInfo; parseFailed?: string }
+    > => {
       let jsonBody: Record<string, unknown>;
       try {
-        jsonBody = (await upstreamRes.json()) as Record<string, unknown>;
+        jsonBody = (await res.json()) as Record<string, unknown>;
       } catch {
-        return jsonResponse({ error: 'OpenRouter 响应格式无法解析，请重试' }, 502);
+        return {
+          ok: false,
+          errInfo: extractOpenRouterErrorInfo(null, ''),
+          parseFailed: 'OpenRouter 响应格式无法解析，请重试',
+        };
+      }
+      if (jsonBody.error) {
+        return {
+          ok: false,
+          errInfo: extractOpenRouterErrorInfo(jsonBody.error, 'OpenRouter 接口返回错误'),
+        };
       }
       const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
       const firstChoice =
@@ -2598,17 +2731,76 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const rawReasoningStr = extractOpenRouterReasoningText(messageObj);
       const { visibleText, thinkText } = splitInlineThinkTags(rawContentStr);
       const mergedReasoning = [rawReasoningStr, thinkText].filter(Boolean).join('\n').trim();
-      const outcome = buildNormalizedProposal(visibleText, mergedReasoning, 0);
+      const responseModel =
+        typeof jsonBody.model === 'string' && jsonBody.model.trim()
+          ? jsonBody.model.trim()
+          : fallbackModelName;
+      const outcome = buildNormalizedProposal(visibleText, mergedReasoning, 0, responseModel);
       if (!outcome.ok) {
-        return jsonResponse({ error: outcome.error }, 502);
+        return {
+          ok: false,
+          errInfo: extractOpenRouterErrorInfo(null, ''),
+          parseFailed: outcome.error,
+        };
       }
-      return jsonResponse(outcome);
+      return { ok: true, outcome };
+    };
+
+    const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+
+    // Non-streaming JSON fallback (if upstream returns application/json directly)
+    if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
+      let parsedRes = await handleNonStreamJson(upstreamRes, activeModel);
+      if (!parsedRes.ok && !parsedRes.parseFailed && !retryUsed) {
+        const retrySpec = buildRetryPayload(
+          parsedRes.errInfo,
+          activeHasReasoning,
+          usedFallbackModel,
+        );
+        if (retrySpec) {
+          retryUsed = true;
+          const retryRes = await sendOpenRouterRequest(retrySpec.payload);
+          if (retryRes && retryRes.ok) {
+            upstreamRes = retryRes;
+            activeModel = retrySpec.model;
+            activeHasReasoning = retrySpec.hasReasoning;
+            usedFallbackModel = retrySpec.isFallback;
+            const retryType = (retryRes.headers.get('content-type') ?? '').toLowerCase();
+            if (!retryType.includes('text/event-stream') || !retryRes.body) {
+              parsedRes = await handleNonStreamJson(retryRes, activeModel);
+            } else {
+              // Proceed into SSE streaming below with retryRes
+              parsedRes = { ok: true, outcome: { __stream: true } };
+            }
+          }
+        }
+      }
+
+      if (!parsedRes.ok) {
+        if (parsedRes.parseFailed) {
+          return jsonResponse({ error: parsedRes.parseFailed }, 502);
+        }
+        return jsonResponse(
+          {
+            error: parsedRes.errInfo.displayMessage
+              ? `OpenRouter 接口返回错误：${parsedRes.errInfo.displayMessage}`
+              : 'OpenRouter 接口返回错误',
+          },
+          parsedRes.errInfo.code === 429 ? 429 : 502,
+        );
+      }
+      if (!('__stream' in parsedRes.outcome)) {
+        return jsonResponse(parsedRes.outcome);
+      }
     }
 
     // Stream real SSE reasoning deltas -> thinking_done -> final validated proposal JSON
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const upstreamReader = upstreamRes.body.getReader();
+    const initialStreamBody = upstreamRes.body;
+    if (!initialStreamBody) {
+      return jsonResponse({ error: 'OpenRouter 响应流为空，请重试' }, 502);
+    }
 
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
@@ -2618,191 +2810,279 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           );
         };
 
-        let sseBuffer = '';
-        let fullContent = '';
-        let fullReasoning = '';
-        let thinkingStartMs: number | null = null;
-        let thinkingEndMs: number | null = null;
-        let thinkingDoneSent = false;
-        let streamErrorMsg: string | null = null;
+        const consumeAttempt = async (
+          resBody: ReadableStream<Uint8Array>,
+          attemptModel: string,
+        ): Promise<{
+          ok: boolean;
+          outcome?: Record<string, unknown>;
+          errInfo?: OpenRouterErrorInfo;
+          emittedAny: boolean;
+          parseFailed?: string;
+        }> => {
+          const reader = resBody.getReader();
+          let sseBuffer = '';
+          let fullContent = '';
+          let fullReasoning = '';
+          let respondedModel = attemptModel;
+          let thinkingStartMs: number | null = null;
+          let thinkingEndMs: number | null = null;
+          let thinkingDoneSent = false;
+          let emittedAny = false;
+          let streamErrInfo: OpenRouterErrorInfo | null = null;
 
-        // Stateful splitter for inline <think>...</think> blocks emitted inside content deltas
-        let insideThinkTag = false;
-        let tagCarry = '';
+          // Stateful splitter for inline <think>...</think> blocks emitted inside content deltas
+          let insideThinkTag = false;
+          let tagCarry = '';
 
-        const emitReasoning = (chunk: string) => {
-          if (!includeReasoning || !chunk) return;
-          if (thinkingStartMs === null) {
-            thinkingStartMs = Date.now();
-          }
-          fullReasoning += chunk;
-          sendEvent('reasoning', { delta: chunk });
-        };
+          const emitReasoning = (chunk: string) => {
+            if (!includeReasoning || !chunk) return;
+            if (thinkingStartMs === null) {
+              thinkingStartMs = Date.now();
+            }
+            fullReasoning += chunk;
+            emittedAny = true;
+            sendEvent('reasoning', { delta: chunk });
+          };
 
-        const markThinkingDone = () => {
-          if (thinkingDoneSent || thinkingStartMs === null) return;
-          thinkingDoneSent = true;
-          thinkingEndMs = Date.now();
-          sendEvent('thinking_done', {
-            durationMs: Math.max(0, thinkingEndMs - thinkingStartMs),
-          });
-        };
+          const markThinkingDone = () => {
+            if (thinkingDoneSent || thinkingStartMs === null) return;
+            thinkingDoneSent = true;
+            thinkingEndMs = Date.now();
+            sendEvent('thinking_done', {
+              durationMs: Math.max(0, thinkingEndMs - thinkingStartMs),
+            });
+          };
 
-        const processContentChunk = (rawChunk: string, flushAll = false) => {
-          let input = tagCarry + rawChunk;
-          tagCarry = '';
+          const processContentChunk = (rawChunk: string, flushAll = false) => {
+            let input = tagCarry + rawChunk;
+            tagCarry = '';
 
-          while (input.length > 0) {
-            if (insideThinkTag) {
-              const closeIdx = input.indexOf('</think>');
-              if (closeIdx !== -1) {
-                emitReasoning(input.slice(0, closeIdx));
-                insideThinkTag = false;
-                input = input.slice(closeIdx + 8);
-                continue;
-              }
-              if (!flushAll) {
-                const tailKeep = findPartialTagSuffixLength(input, '</think>');
-                if (tailKeep > 0) {
-                  emitReasoning(input.slice(0, input.length - tailKeep));
-                  tagCarry = input.slice(input.length - tailKeep);
-                  return;
+            while (input.length > 0) {
+              if (insideThinkTag) {
+                const closeIdx = input.indexOf('</think>');
+                if (closeIdx !== -1) {
+                  emitReasoning(input.slice(0, closeIdx));
+                  insideThinkTag = false;
+                  input = input.slice(closeIdx + 8);
+                  continue;
                 }
-              }
-              emitReasoning(input);
-              return;
-            } else {
-              const openIdx = input.indexOf('<think>');
-              if (openIdx !== -1) {
-                const before = input.slice(0, openIdx);
-                if (before.trim()) {
-                  markThinkingDone();
+                if (!flushAll) {
+                  const tailKeep = findPartialTagSuffixLength(input, '</think>');
+                  if (tailKeep > 0) {
+                    emitReasoning(input.slice(0, input.length - tailKeep));
+                    tagCarry = input.slice(input.length - tailKeep);
+                    return;
+                  }
                 }
-                fullContent += before;
-                insideThinkTag = true;
-                input = input.slice(openIdx + 7);
-                continue;
-              }
-              if (!flushAll) {
-                const tailKeep = findPartialTagSuffixLength(input, '<think>');
-                if (tailKeep > 0) {
-                  const safe = input.slice(0, input.length - tailKeep);
-                  if (safe.trim()) {
+                emitReasoning(input);
+                return;
+              } else {
+                const openIdx = input.indexOf('<think>');
+                if (openIdx !== -1) {
+                  const before = input.slice(0, openIdx);
+                  if (before.trim()) {
                     markThinkingDone();
                   }
-                  fullContent += safe;
-                  tagCarry = input.slice(input.length - tailKeep);
-                  return;
+                  fullContent += before;
+                  insideThinkTag = true;
+                  input = input.slice(openIdx + 7);
+                  continue;
                 }
+                if (!flushAll) {
+                  const tailKeep = findPartialTagSuffixLength(input, '<think>');
+                  if (tailKeep > 0) {
+                    const safe = input.slice(0, input.length - tailKeep);
+                    if (safe.trim()) {
+                      markThinkingDone();
+                    }
+                    fullContent += safe;
+                    tagCarry = input.slice(input.length - tailKeep);
+                    return;
+                  }
+                }
+                if (input.trim()) {
+                  markThinkingDone();
+                }
+                fullContent += input;
+                return;
               }
-              if (input.trim()) {
-                markThinkingDone();
-              }
-              fullContent += input;
+            }
+          };
+
+          const processUpstreamLine = (line: string) => {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith(':')) return;
+            if (!trimmed.startsWith('data:')) return;
+            const payloadStr = trimmed.slice(5).trim();
+            if (!payloadStr || payloadStr === '[DONE]') return;
+
+            let parsedChunk: Record<string, unknown>;
+            try {
+              parsedChunk = JSON.parse(payloadStr) as Record<string, unknown>;
+            } catch {
               return;
             }
-          }
-        };
 
-        const processUpstreamLine = (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith(':')) return;
-          if (!trimmed.startsWith('data:')) return;
-          const payloadStr = trimmed.slice(5).trim();
-          if (!payloadStr || payloadStr === '[DONE]') return;
+            if (typeof parsedChunk.model === 'string' && parsedChunk.model.trim()) {
+              respondedModel = parsedChunk.model.trim();
+            }
 
-          let parsedChunk: Record<string, unknown>;
+            if (parsedChunk.error) {
+              streamErrInfo = extractOpenRouterErrorInfo(
+                parsedChunk.error,
+                'OpenRouter 流式返回错误',
+              );
+              return;
+            }
+
+            const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
+            const first =
+              choices[0] && typeof choices[0] === 'object'
+                ? (choices[0] as Record<string, unknown>)
+                : null;
+            if (!first) return;
+
+            const delta =
+              first.delta && typeof first.delta === 'object'
+                ? (first.delta as Record<string, unknown>)
+                : null;
+            if (!delta) return;
+
+            const reasoningDelta = extractOpenRouterReasoningText(delta);
+            if (reasoningDelta) {
+              emitReasoning(reasoningDelta);
+            }
+
+            const contentDelta = extractOpenRouterMessageText(delta.content);
+            if (contentDelta) {
+              processContentChunk(contentDelta, false);
+            }
+          };
+
           try {
-            parsedChunk = JSON.parse(payloadStr) as Record<string, unknown>;
-          } catch {
-            return;
-          }
-
-          if (parsedChunk.error) {
-            const errVal = parsedChunk.error;
-            if (typeof errVal === 'string') {
-              streamErrorMsg = errVal.trim().slice(0, 200);
-            } else if (typeof errVal === 'object' && errVal !== null) {
-              const msg = (errVal as { message?: unknown }).message;
-              streamErrorMsg =
-                typeof msg === 'string' ? msg.trim().slice(0, 200) : 'OpenRouter 流式返回错误';
-            } else {
-              streamErrorMsg = 'OpenRouter 流式返回错误';
-            }
-            return;
-          }
-
-          const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
-          const first =
-            choices[0] && typeof choices[0] === 'object'
-              ? (choices[0] as Record<string, unknown>)
-              : null;
-          if (!first) return;
-
-          const delta =
-            first.delta && typeof first.delta === 'object'
-              ? (first.delta as Record<string, unknown>)
-              : null;
-          if (!delta) return;
-
-          const reasoningDelta = extractOpenRouterReasoningText(delta);
-          if (reasoningDelta) {
-            emitReasoning(reasoningDelta);
-          }
-
-          const contentDelta = extractOpenRouterMessageText(delta.content);
-          if (contentDelta) {
-            processContentChunk(contentDelta, false);
-          }
-        };
-
-        try {
-          while (true) {
-            const { value, done } = await upstreamReader.read();
-            if (done) break;
-            sseBuffer += decoder.decode(value, { stream: true });
-            const lines = sseBuffer.split(/\r?\n/);
-            sseBuffer = lines.pop() ?? '';
-            for (const line of lines) {
-              processUpstreamLine(line);
-              if (streamErrorMsg) break;
-            }
-            if (streamErrorMsg) break;
-          }
-
-          if (!streamErrorMsg) {
-            const tail = sseBuffer + decoder.decode();
-            if (tail.trim()) {
-              for (const line of tail.split(/\r?\n/)) {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              sseBuffer += decoder.decode(value, { stream: true });
+              const lines = sseBuffer.split(/\r?\n/);
+              sseBuffer = lines.pop() ?? '';
+              for (const line of lines) {
                 processUpstreamLine(line);
+                if (streamErrInfo) break;
               }
+              if (streamErrInfo) break;
             }
-            processContentChunk('', true);
-            markThinkingDone();
-          }
 
-          if (streamErrorMsg) {
-            sendEvent('error', { error: streamErrorMsg, status: 502 });
-          } else {
+            if (!streamErrInfo) {
+              const tail = sseBuffer + decoder.decode();
+              if (tail.trim()) {
+                for (const line of tail.split(/\r?\n/)) {
+                  processUpstreamLine(line);
+                }
+              }
+              processContentChunk('', true);
+              markThinkingDone();
+            }
+
+            if (streamErrInfo) {
+              return { ok: false, errInfo: streamErrInfo, emittedAny };
+            }
             const durationMs =
               thinkingStartMs !== null
                 ? Math.max(0, (thinkingEndMs ?? Date.now()) - thinkingStartMs)
                 : 0;
-            const outcome = buildNormalizedProposal(fullContent, fullReasoning, durationMs);
+            const outcome = buildNormalizedProposal(
+              fullContent,
+              fullReasoning,
+              durationMs,
+              respondedModel,
+            );
             if (!outcome.ok) {
-              sendEvent('error', { error: outcome.error, status: 502 });
-            } else {
-              sendEvent('result', outcome);
+              return { ok: false, emittedAny, parseFailed: outcome.error };
             }
+            return { ok: true, outcome, emittedAny };
+          } catch {
+            return { ok: false, emittedAny, parseFailed: '读取 AI 流式响应失败，请重试' };
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore
+            }
+          }
+        };
+
+        try {
+          let result = await consumeAttempt(initialStreamBody, activeModel);
+
+          if (!result.ok && result.errInfo && !result.emittedAny && !retryUsed) {
+            const retrySpec = buildRetryPayload(
+              result.errInfo,
+              activeHasReasoning,
+              usedFallbackModel,
+            );
+            if (retrySpec) {
+              retryUsed = true;
+              const retryRes = await sendOpenRouterRequest(retrySpec.payload);
+              if (retryRes && retryRes.ok) {
+                activeModel = retrySpec.model;
+                activeHasReasoning = retrySpec.hasReasoning;
+                usedFallbackModel = retrySpec.isFallback;
+                const retryType = (retryRes.headers.get('content-type') ?? '').toLowerCase();
+                if (!retryType.includes('text/event-stream') || !retryRes.body) {
+                  const jsonOutcome = await handleNonStreamJson(retryRes, activeModel);
+                  if (jsonOutcome.ok) {
+                    result = { ok: true, outcome: jsonOutcome.outcome, emittedAny: false };
+                  } else {
+                    result = {
+                      ok: false,
+                      errInfo: jsonOutcome.errInfo,
+                      emittedAny: false,
+                      parseFailed: jsonOutcome.parseFailed,
+                    };
+                  }
+                } else {
+                  result = await consumeAttempt(retryRes.body, activeModel);
+                }
+              } else if (retryRes && !retryRes.ok) {
+                try {
+                  const errBody = (await retryRes.json()) as { error?: unknown };
+                  result = {
+                    ok: false,
+                    emittedAny: false,
+                    errInfo: extractOpenRouterErrorInfo(
+                      errBody?.error,
+                      `HTTP ${retryRes.status}`,
+                    ),
+                  };
+                } catch {
+                  result = {
+                    ok: false,
+                    emittedAny: false,
+                    errInfo: extractOpenRouterErrorInfo(null, `HTTP ${retryRes.status}`),
+                  };
+                }
+              }
+            }
+          }
+
+          if (result.ok && result.outcome) {
+            sendEvent('result', result.outcome);
+          } else if (result.parseFailed) {
+            sendEvent('error', { error: result.parseFailed, status: 502 });
+          } else {
+            const errMsg = result.errInfo?.displayMessage
+              ? `OpenRouter 接口返回错误：${result.errInfo.displayMessage}`
+              : 'OpenRouter 流式返回错误';
+            sendEvent('error', {
+              error: errMsg,
+              status: result.errInfo?.code === 429 ? 429 : 502,
+            });
           }
         } catch {
           sendEvent('error', { error: '读取 AI 流式响应失败，请重试', status: 502 });
         } finally {
-          try {
-            upstreamReader.releaseLock();
-          } catch {
-            // Ignore
-          }
           controller.close();
         }
       },
@@ -2906,6 +3186,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       newScore: number | null;
     }> = [];
     const deleteScores: Array<{ studentId: number; quizId: number }> = [];
+    const setCellColors: Array<{
+      studentId: number | null;
+      tempStudentName: string | null;
+      quizId: number | null;
+      tempQuizKey: string | null;
+      newColor: string | null;
+    }> = [];
 
     // Pre-validate every action before any D1 write occurs
     for (let i = 0; i < body.actions.length; i++) {
@@ -3073,6 +3360,45 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
         deleteQuizIdSet.add(quizId);
         deleteQuizzes.push(quizId);
+      } else if (type === 'set_cell_color') {
+        const studentId = parseFlexiblePositiveIntId(item.studentId);
+        const tempStudentName =
+          typeof item.tempStudentName === 'string'
+            ? item.tempStudentName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+            : null;
+        const quizId = parseFlexiblePositiveIntId(item.quizId);
+        const tempQuizKey =
+          typeof item.tempQuizKey === 'string' ? item.tempQuizKey.trim().slice(0, 64) : null;
+
+        if (studentId === null && !tempStudentName) {
+          return jsonResponse({ error: `第 ${i + 1} 条颜色设置缺少学生标识` }, 400);
+        }
+        if (studentId !== null && !existingStudentsById.has(studentId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条颜色设置对应的学生不存在` }, 400);
+        }
+        if (quizId === null && !tempQuizKey) {
+          return jsonResponse({ error: `第 ${i + 1} 条颜色设置缺少小测标识` }, 400);
+        }
+        if (quizId !== null && !existingQuizzesById.has(quizId)) {
+          return jsonResponse({ error: `第 ${i + 1} 条颜色设置对应的小测不存在` }, 400);
+        }
+
+        let newColor: string | null = null;
+        if (item.newColor !== null && item.newColor !== undefined && item.newColor !== '') {
+          const normalized = normalizeCellColor(item.newColor);
+          if (!normalized) {
+            return jsonResponse({ error: `第 ${i + 1} 条单元格颜色无效` }, 400);
+          }
+          newColor = normalized;
+        }
+
+        setCellColors.push({
+          studentId,
+          tempStudentName: studentId === null ? tempStudentName : null,
+          quizId,
+          tempQuizKey: quizId === null ? tempQuizKey : null,
+          newColor,
+        });
       } else {
         return jsonResponse({ error: `第 ${i + 1} 条包含不支持的操作类型：${type}` }, 400);
       }
@@ -3100,6 +3426,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     for (const del of deleteScores) {
       if (deleteStudentIdSet.has(del.studentId) || deleteQuizIdSet.has(del.quizId)) {
         return jsonResponse({ error: '不能对正在删除的学生或小测同时执行单独删分操作' }, 400);
+      }
+    }
+    for (const cc of setCellColors) {
+      if (
+        (cc.studentId !== null && deleteStudentIdSet.has(cc.studentId)) ||
+        (cc.quizId !== null && deleteQuizIdSet.has(cc.quizId))
+      ) {
+        return jsonResponse({ error: '不能同时修改颜色和删除同一学生或小测' }, 400);
       }
     }
 
@@ -3134,6 +3468,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           : (createQuizByTempKey.get(sc.tempQuizKey!)?.maxScore ?? 100);
       if (sc.newScore !== null && (sc.newScore < 0 || sc.newScore > maxScore)) {
         return jsonResponse({ error: `分数 ${sc.newScore} 超出 0 至 ${maxScore} 范围` }, 400);
+      }
+    }
+    for (let i = 0; i < setCellColors.length; i++) {
+      const cc = setCellColors[i];
+      if (cc.studentId === null && (!cc.tempStudentName || !addStudentNameSet.has(cc.tempStudentName))) {
+        return jsonResponse({ error: `颜色设置引用了无效的新增学生：${cc.tempStudentName ?? ''}` }, 400);
+      }
+      if (cc.quizId === null && (!cc.tempQuizKey || !createQuizByTempKey.has(cc.tempQuizKey))) {
+        return jsonResponse({ error: `颜色设置引用了无效的新建小测：${cc.tempQuizKey ?? ''}` }, 400);
       }
     }
 
@@ -3214,6 +3557,33 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
     }
 
+    for (const cc of setCellColors) {
+      const resolvedStudentId =
+        cc.studentId !== null ? cc.studentId : createdStudentIdByName.get(cc.tempStudentName!)!;
+      const resolvedQuizId =
+        cc.quizId !== null ? cc.quizId : createdQuizIdByTempKey.get(cc.tempQuizKey!)!;
+      if (cc.newColor === null) {
+        batchStatements.push(
+          db
+            .prepare(
+              'UPDATE scores SET cell_color = NULL, updated_at = ? WHERE student_id = ? AND quiz_id = ?',
+            )
+            .bind(now, resolvedStudentId, resolvedQuizId),
+        );
+      } else {
+        batchStatements.push(
+          db
+            .prepare(
+              `INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at)
+               VALUES (?, ?, NULL, ?, ?)
+               ON CONFLICT(student_id, quiz_id)
+               DO UPDATE SET cell_color = excluded.cell_color, updated_at = excluded.updated_at`,
+            )
+            .bind(resolvedStudentId, resolvedQuizId, cc.newColor, now),
+        );
+      }
+    }
+
     for (const studentId of deleteStudents) {
       batchStatements.push(
         db.prepare('DELETE FROM scores WHERE student_id = ?').bind(studentId),
@@ -3242,7 +3612,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         updateQuizzes.length +
         deleteQuizzes.length +
         upsertScores.length +
-        deleteScores.length,
+        deleteScores.length +
+        setCellColors.length,
       createdStudents: addStudents.length,
       renamedStudents: renameStudents.length,
       deletedStudents: deleteStudents.length,
@@ -3251,6 +3622,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       deletedQuizzes: deleteQuizzes.length,
       upsertedScores: upsertScores.length,
       deletedScores: deleteScores.length,
+      updatedCellColors: setCellColors.length,
     });
   }
 
@@ -3269,6 +3641,151 @@ const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
+// Verified free multimodal fallback models on OpenRouter (per models[] fallback docs, max 3 entries)
+const OPENROUTER_IMAGE_MODELS = [
+  OPENROUTER_MODEL,
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+] as const;
+const OPENROUTER_IMAGE_FALLBACK_PRIMARY = 'google/gemma-4-31b-it:free';
+const OPENROUTER_IMAGE_FALLBACK_CHAIN = [
+  'google/gemma-4-31b-it:free',
+  'google/gemma-4-26b-a4b-it:free',
+  'openrouter/free',
+] as const;
+
+interface OpenRouterErrorInfo {
+  code: number | null;
+  message: string;
+  providerName: string;
+  raw: string;
+  displayMessage: string;
+  shouldRetryWithoutReasoning: boolean;
+  isProviderFailure: boolean;
+}
+
+function sanitizeDiagnosticText(raw: string, maxLen = 220): string {
+  return raw
+    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[image-data]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\bsk-(?:or-)?[A-Za-z0-9_-]{8,}\b/g, '[redacted-key]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function unwrapRawErrorDetail(raw: unknown): string {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        return unwrapRawErrorDetail(parsed);
+      } catch {
+        return sanitizeDiagnosticText(trimmed);
+      }
+    }
+    return sanitizeDiagnosticText(trimmed);
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const nestedMsg = (obj.error as Record<string, unknown>).message;
+      if (typeof nestedMsg === 'string' && nestedMsg.trim()) {
+        return sanitizeDiagnosticText(nestedMsg);
+      }
+    }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return sanitizeDiagnosticText(obj.error);
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return sanitizeDiagnosticText(obj.message);
+    }
+    if (typeof obj.detail === 'string' && obj.detail.trim()) {
+      return sanitizeDiagnosticText(obj.detail);
+    }
+    try {
+      return sanitizeDiagnosticText(JSON.stringify(obj));
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function extractOpenRouterErrorInfo(
+  errVal: unknown,
+  fallbackMessage: string,
+): OpenRouterErrorInfo {
+  let code: number | null = null;
+  let message = '';
+  let providerName = '';
+  let raw = '';
+
+  if (typeof errVal === 'string') {
+    message = sanitizeDiagnosticText(errVal, 200);
+  } else if (errVal && typeof errVal === 'object' && !Array.isArray(errVal)) {
+    const obj = errVal as Record<string, unknown>;
+    if (typeof obj.code === 'number' && Number.isFinite(obj.code)) {
+      code = obj.code;
+    } else if (typeof obj.code === 'string' && /^\d{3}$/.test(obj.code.trim())) {
+      code = Number(obj.code.trim());
+    }
+    if (typeof obj.message === 'string') {
+      message = sanitizeDiagnosticText(obj.message, 200);
+    }
+    if (obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)) {
+      const meta = obj.metadata as Record<string, unknown>;
+      if (typeof meta.provider_name === 'string') {
+        providerName = sanitizeDiagnosticText(meta.provider_name, 60);
+      }
+      if (meta.raw !== undefined) {
+        raw = unwrapRawErrorDetail(meta.raw);
+      }
+    }
+  }
+
+  const baseMsg = message || sanitizeDiagnosticText(fallbackMessage, 200);
+  let displayMessage = baseMsg;
+  if (providerName || raw) {
+    const detailPart =
+      providerName && raw
+        ? `${providerName}：${raw}`
+        : providerName || raw;
+    displayMessage = baseMsg ? `${baseMsg}（${detailPart}）` : detailPart;
+  }
+
+  const combinedLower = `${baseMsg} ${raw}`.toLowerCase();
+  const shouldRetryWithoutReasoning =
+    /(reasoning|effort|thinking)/.test(combinedLower) &&
+    /(unsupported|not support|invalid|unknown|unexpected|unrecognized|not allowed|cannot|disabled|mandatory)/.test(
+      combinedLower,
+    );
+  const isProviderFailure =
+    combinedLower.includes('provider returned error') ||
+    combinedLower.includes('content safety screening') ||
+    combinedLower.includes('temporarily unavailable') ||
+    combinedLower.includes('upstream') ||
+    combinedLower.includes('failed to generate') ||
+    combinedLower.includes('overloaded') ||
+    combinedLower.includes('rate limit') ||
+    code === 429 ||
+    code === 500 ||
+    code === 502 ||
+    code === 503 ||
+    code === 504;
+
+  return {
+    code,
+    message: baseMsg,
+    providerName,
+    raw,
+    displayMessage,
+    shouldRetryWithoutReasoning,
+    isProviderFailure,
+  };
+}
 
 function sanitizeAiHistory(
   raw: unknown,
@@ -3474,6 +3991,9 @@ function sanitizeAiImages(raw: unknown):
 
     const padding = base64Data.endsWith('==') ? 2 : base64Data.endsWith('=') ? 1 : 0;
     const approxBytes = Math.max(0, Math.floor((base64Data.length * 3) / 4) - padding);
+    if (approxBytes <= 0) {
+      return { error: `第 ${i + 1} 张图片数据无效` };
+    }
     if (approxBytes > AI_MAX_IMAGE_BYTES) {
       return { error: `第 ${i + 1} 张图片超过 4 MB 限制` };
     }
@@ -3494,6 +4014,7 @@ function normalizeProposedActions(
   studentIdByName: Map<string, string>,
   quizById: Map<string, { title: string; quizDate: string; maxScore: number }>,
   scoreLookup: Map<string, number>,
+  cellColorLookup: Map<string, string>,
   todayStr: string,
 ): Array<Record<string, unknown>> {
   if (!Array.isArray(rawActions)) return [];
@@ -3666,6 +4187,63 @@ function normalizeProposedActions(
         quizTitle: quiz.title,
         oldScore: authoritativeOldScore,
       });
+    } else if (type === 'set_cell_color') {
+      const parsedSid = parseFlexiblePositiveIntId(item.studentId);
+      const parsedQid = parseFlexiblePositiveIntId(item.quizId);
+      let studentId: string | null =
+        parsedSid !== null && studentById.has(String(parsedSid)) ? String(parsedSid) : null;
+      const tempStudentName =
+        !studentId && typeof item.tempStudentName === 'string' && item.tempStudentName.trim()
+          ? item.tempStudentName.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
+          : null;
+      if (!studentId && tempStudentName && studentIdByName.has(tempStudentName)) {
+        studentId = studentIdByName.get(tempStudentName)!;
+      }
+
+      const quizId: string | null =
+        parsedQid !== null && quizById.has(String(parsedQid)) ? String(parsedQid) : null;
+      const tempQuizKey =
+        !quizId && typeof item.tempQuizKey === 'string' && item.tempQuizKey.trim()
+          ? item.tempQuizKey.trim().slice(0, 64)
+          : null;
+
+      if ((!studentId && !tempStudentName) || (!quizId && !tempQuizKey)) continue;
+
+      const studentName = studentId
+        ? studentById.get(studentId)!
+        : (tempStudentName ?? (typeof item.studentName === 'string' ? item.studentName.trim() : ''));
+      const quizTitle = quizId
+        ? quizById.get(quizId)!.title
+        : (typeof item.quizTitle === 'string' ? item.quizTitle.trim() : '');
+
+      const authoritativeOldColor =
+        studentId && quizId ? (cellColorLookup.get(`${studentId}:${quizId}`) ?? null) : null;
+
+      let newColor: string | null = null;
+      if (item.newColor !== null && item.newColor !== undefined && item.newColor !== '') {
+        const lower = typeof item.newColor === 'string' ? item.newColor.trim().toLowerCase() : '';
+        if (lower === 'none' || lower === 'clear') {
+          newColor = null;
+        } else {
+          const normalized = normalizeCellColor(item.newColor);
+          if (!normalized) continue;
+          newColor = normalized;
+        }
+      }
+
+      if (studentId && quizId && authoritativeOldColor === newColor) continue;
+
+      results.push({
+        type: 'set_cell_color',
+        studentId,
+        tempStudentName: studentId ? null : tempStudentName,
+        quizId,
+        tempQuizKey: quizId ? null : tempQuizKey,
+        studentName,
+        quizTitle,
+        oldColor: authoritativeOldColor,
+        newColor,
+      });
     }
   }
 
@@ -3681,7 +4259,7 @@ function normalizeProposedActions(
     if (t === 'update_quiz' && deletedQuizIds.has(String(r.quizId))) {
       return false;
     }
-    if (t === 'upsert_score' || t === 'delete_score') {
+    if (t === 'upsert_score' || t === 'delete_score' || t === 'set_cell_color') {
       if (r.studentId && deletedStudentIds.has(String(r.studentId))) return false;
       if (r.quizId && deletedQuizIds.has(String(r.quizId))) return false;
     }

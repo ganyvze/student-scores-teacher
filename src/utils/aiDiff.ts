@@ -1,4 +1,5 @@
 import type { AiAction, Quiz, Student } from '../types/gradebook';
+import { normalizeCellColor } from './cellColors';
 import { roundToOneDecimal, sortQuizzesChronologically } from './gradebookLogic';
 
 export interface DiffStudentRow {
@@ -35,6 +36,10 @@ export interface DiffCellData {
   colKey: string;
   oldScore: number | null;
   newScore: number | null;
+  oldColor: string | null;
+  newColor: string | null;
+  hasScoreDiff: boolean;
+  hasColorDiff: boolean;
   status: DiffCellStatus;
   hasDiff: boolean;
 }
@@ -44,6 +49,7 @@ export interface AiDiffMatrix {
   columns: DiffQuizColumn[];
   cells: Record<string, Record<string, DiffCellData>>;
   changedCellCount: number;
+  changedColorCellCount: number;
   changedRowCount: number;
 }
 
@@ -225,25 +231,53 @@ export function buildAiDiffMatrix(
     for (const cKey of colOrder) {
       const col = colMap.get(cKey)!;
       let oldScore: number | null = null;
+      let oldColor: string | null = null;
       if (row.studentId && col.quizId) {
         const quiz = originalQuizzesById.get(col.quizId);
         const val = quiz?.scores[row.studentId];
         if (typeof val === 'number' && Number.isFinite(val)) {
           oldScore = val;
         }
+        oldColor = normalizeCellColor(quiz?.cellColors?.[row.studentId]);
       }
       cells[rKey][cKey] = {
         rowKey: rKey,
         colKey: cKey,
         oldScore,
         newScore: oldScore,
+        oldColor,
+        newColor: oldColor,
+        hasScoreDiff: false,
+        hasColorDiff: false,
         status: 'unchanged',
         hasDiff: false,
       };
     }
   }
 
-  // Pass 2: apply score upserts and deletes (skip cells belonging to deleted rows/columns)
+  const refreshCellDiffFlags = (cell: DiffCellData, rowKey: string) => {
+    cell.hasScoreDiff = cell.oldScore !== cell.newScore;
+    cell.hasColorDiff = cell.oldColor !== cell.newColor;
+    cell.hasDiff = cell.hasScoreDiff || cell.hasColorDiff;
+    if (cell.hasScoreDiff) {
+      if (cell.oldScore === null && cell.newScore !== null) {
+        cell.status = 'added';
+      } else if (cell.oldScore !== null && cell.newScore === null) {
+        cell.status = 'deleted';
+      } else {
+        cell.status = 'changed';
+      }
+    } else if (cell.hasColorDiff) {
+      cell.status = 'changed';
+    } else {
+      cell.status = 'unchanged';
+    }
+    if (cell.hasDiff) {
+      rowMap.get(rowKey)!.hasAnyChange = true;
+    }
+  };
+
+  // Pass 2: apply score upserts, deletes, and cell color changes (skip cells belonging to deleted rows/columns)
   for (const action of actions) {
     if (action.type === 'upsert_score') {
       const rKey = resolveActionRowKey(action.studentId, action.tempStudentName, action.studentName, rowMap, studentNameToKey);
@@ -257,14 +291,7 @@ export function buildAiDiffMatrix(
           ? roundToOneDecimal(action.newScore)
           : null;
       cell.newScore = normalizedNew;
-      if (cell.oldScore !== cell.newScore) {
-        cell.status = cell.oldScore === null ? 'added' : 'changed';
-        cell.hasDiff = true;
-        rowMap.get(rKey)!.hasAnyChange = true;
-      } else {
-        cell.status = 'unchanged';
-        cell.hasDiff = false;
-      }
+      refreshCellDiffFlags(cell, rKey);
     } else if (action.type === 'delete_score') {
       const rKey = getStudentRowKey(action.studentId);
       const cKey = getQuizColKey(action.quizId);
@@ -273,14 +300,17 @@ export function buildAiDiffMatrix(
 
       const cell = cells[rKey][cKey];
       cell.newScore = null;
-      if (cell.oldScore !== null) {
-        cell.status = 'deleted';
-        cell.hasDiff = true;
-        rowMap.get(rKey)!.hasAnyChange = true;
-      } else {
-        cell.status = 'unchanged';
-        cell.hasDiff = false;
-      }
+      cell.newColor = null;
+      refreshCellDiffFlags(cell, rKey);
+    } else if (action.type === 'set_cell_color') {
+      const rKey = resolveActionRowKey(action.studentId, action.tempStudentName, action.studentName, rowMap, studentNameToKey);
+      const cKey = resolveActionColKey(action.quizId, action.tempQuizKey, action.quizTitle, colMap, quizTitleToKey);
+      if (!rKey || !cKey || !cells[rKey]?.[cKey]) continue;
+      if (rowMap.get(rKey)?.isDeleted || colMap.get(cKey)?.isDeleted) continue;
+
+      const cell = cells[rKey][cKey];
+      cell.newColor = normalizeCellColor(action.newColor);
+      refreshCellDiffFlags(cell, rKey);
     }
   }
 
@@ -292,6 +322,9 @@ export function buildAiDiffMatrix(
       if (row.isDeleted || col.isDeleted) {
         const cell = cells[rKey][cKey];
         cell.newScore = null;
+        cell.newColor = null;
+        cell.hasScoreDiff = cell.oldScore !== null;
+        cell.hasColorDiff = cell.oldColor !== null;
         cell.status = cell.oldScore !== null ? 'deleted' : 'unchanged';
         cell.hasDiff = cell.oldScore !== null;
       }
@@ -308,19 +341,24 @@ export function buildAiDiffMatrix(
     });
 
   let changedCellCount = 0;
+  let changedColorCellCount = 0;
   let changedRowCount = 0;
   for (const row of rows) {
     if (row.hasAnyChange) changedRowCount += 1;
     if (row.isDeleted) continue;
     for (const col of columns) {
       if (col.isDeleted) continue;
-      if (cells[row.rowKey]?.[col.colKey]?.hasDiff) {
+      const cell = cells[row.rowKey]?.[col.colKey];
+      if (cell?.hasScoreDiff) {
         changedCellCount += 1;
+      }
+      if (cell?.hasColorDiff) {
+        changedColorCellCount += 1;
       }
     }
   }
 
-  return { rows, columns, cells, changedCellCount, changedRowCount };
+  return { rows, columns, cells, changedCellCount, changedColorCellCount, changedRowCount };
 }
 
 function resolveActionRowKey(
@@ -437,6 +475,64 @@ export function updateCellScoreInActions(
   }
 
   void students;
+  return [...actions, nextAction];
+}
+
+export function updateCellColorInActions(
+  actions: AiAction[],
+  quizzes: Quiz[],
+  row: DiffStudentRow,
+  col: DiffQuizColumn,
+  nextColor: string | null,
+): AiAction[] {
+  if (row.isDeleted || col.isDeleted) {
+    return actions;
+  }
+  const normalizedNext = normalizeCellColor(nextColor);
+
+  let oldColor: string | null = null;
+  if (row.studentId && col.quizId) {
+    const originalQuiz = quizzes.find((q) => q.id === col.quizId);
+    oldColor = normalizeCellColor(originalQuiz?.cellColors?.[row.studentId]);
+  }
+
+  const matchesTarget = (action: AiAction): boolean => {
+    if (action.type !== 'set_cell_color') return false;
+    const actionStudentMatch = row.studentId
+      ? action.studentId === row.studentId
+      : action.tempStudentName?.trim() === row.tempStudentName?.trim() ||
+        action.studentName.trim() === row.displayName.trim();
+    const actionQuizMatch = col.quizId
+      ? action.quizId === col.quizId
+      : action.tempQuizKey?.trim() === col.tempQuizKey?.trim();
+    return Boolean(actionStudentMatch && actionQuizMatch);
+  };
+
+  const existingIdx = actions.findIndex(matchesTarget);
+
+  if (oldColor === normalizedNext) {
+    if (existingIdx !== -1) {
+      return actions.filter((_, idx) => idx !== existingIdx);
+    }
+    return actions;
+  }
+
+  const nextAction: AiAction = {
+    type: 'set_cell_color',
+    studentId: row.studentId ?? null,
+    tempStudentName: row.studentId ? null : (row.tempStudentName ?? row.displayName),
+    quizId: col.quizId ?? null,
+    tempQuizKey: col.quizId ? null : col.tempQuizKey,
+    studentName: row.displayName,
+    quizTitle: col.title,
+    oldColor,
+    newColor: normalizedNext,
+  };
+
+  if (existingIdx !== -1) {
+    return actions.map((item, idx) => (idx === existingIdx ? nextAction : item));
+  }
+
   return [...actions, nextAction];
 }
 

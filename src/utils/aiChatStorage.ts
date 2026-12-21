@@ -4,6 +4,7 @@ import type {
   AiConversationHistoryItem,
   AiProposalStatus,
 } from '../types/gradebook';
+import { getCellColorLabel } from './cellColors';
 
 export const AI_CHAT_STORAGE_KEY = 'jianji_ai_chat_history_v1';
 
@@ -216,6 +217,8 @@ function formatActionBrief(action: AiAction): string {
       return `调整成绩 ${action.studentName}/${action.quizTitle}: ${action.newScore ?? '缺考'}`;
     case 'delete_score':
       return `清除成绩 ${action.studentName}/${action.quizTitle}`;
+    case 'set_cell_color':
+      return `标记颜色 ${action.studentName}/${action.quizTitle}: ${action.newColor ? getCellColorLabel(action.newColor) : '清除颜色'}`;
   }
 }
 

@@ -2791,3 +2791,567 @@ test('Class management: copy duplicates roster/quizzes/scores/colors cleanly, re
   assert.equal(delLastJson.error, '至少保留一个班级');
 });
 
+test('AI mode rejects image-only requests with empty prompt', async () => {
+  const { db, tables } = createMockD1();
+  tables.students.push({
+    id: 1,
+    name: '林思雨',
+    parent_code_hash: null,
+    parent_code_salt: null,
+    qr_token_hash: null,
+    qr_token_enc: null,
+    code_version: 1,
+    parent_enabled: 1,
+    failed_attempts: 0,
+    lock_until: null,
+    created_at: 1000,
+  });
+
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+  };
+  const teacherToken = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
+
+  // Minimal valid base64 payload (1x1 JPEG bytes header sample)
+  const sampleBase64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+
+  let fetchCalled = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error('should not call OpenRouter when prompt is empty');
+  };
+
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '   ',
+          images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
+          thinkingLevel: 'low',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 400);
+    const json = (await res.json()) as { error: string };
+    assert.equal(json.error, '请同时输入修改指令后再发送图片');
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OpenRouter multimodal requests send fallback models, retry provider/reasoning errors, and surface metadata.raw safely', async () => {
+  const { db, tables } = createMockD1();
+  tables.students.push({
+    id: 1,
+    name: '林思雨',
+    parent_code_hash: null,
+    parent_code_salt: null,
+    qr_token_hash: null,
+    qr_token_enc: null,
+    code_version: 1,
+    parent_enabled: 1,
+    failed_attempts: 0,
+    lock_until: null,
+    created_at: 1000,
+  });
+
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+  };
+  const teacherToken = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
+  const sampleBase64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+
+  const originalFetch = globalThis.fetch;
+
+  // 1. Primary image request returns non-2xx Provider returned error -> retries once with fallback model & succeeds
+  const seenBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    seenBodies.push(body);
+    if (seenBodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 503,
+            message: 'Provider returned error',
+            metadata: {
+              provider_name: 'NVIDIA',
+              raw: JSON.stringify({
+                error: { message: 'content safety screening is temporarily unavailable' },
+              }),
+            },
+          },
+        }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        model: 'google/gemma-4-31b-it:free',
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ summary: '已识别成绩', actions: [] }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '识别图片成绩',
+          images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
+          thinkingLevel: 'low',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { ok: boolean; model: string; summary: string };
+    assert.equal(json.ok, true);
+    assert.equal(json.model, 'google/gemma-4-31b-it:free');
+    assert.equal(seenBodies.length, 2);
+
+    // Primary payload matches OpenRouter multimodal spec (text before image_url + models fallback + allow_fallbacks)
+    const firstMessages = seenBodies[0].messages as Array<{ role: string; content: unknown }>;
+    const userContent = firstMessages[firstMessages.length - 1].content as Array<Record<string, unknown>>;
+    assert.equal(userContent[0].type, 'text');
+    assert.equal(userContent[1].type, 'image_url');
+    assert.deepEqual(seenBodies[0].provider, { allow_fallbacks: true });
+    assert.deepEqual(seenBodies[0].models, [
+      'nvidia/nemotron-3.5-super-vl:free',
+      'google/gemma-4-31b-it:free',
+      'google/gemma-4-26b-a4b-it:free',
+    ]);
+
+    // Fallback payload switches primary model to gemma-4-31b-it:free
+    assert.equal(seenBodies[1].model, 'google/gemma-4-31b-it:free');
+    assert.deepEqual(seenBodies[1].models, [
+      'google/gemma-4-31b-it:free',
+      'google/gemma-4-26b-a4b-it:free',
+      'openrouter/free',
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 2. When both attempts fail with Provider returned error, surface provider_name and raw (with secrets scrubbed)
+  let failCalls = 0;
+  globalThis.fetch = async () => {
+    failCalls += 1;
+    return new Response(
+      JSON.stringify({
+        error: {
+          code: 502,
+          message: 'Provider returned error',
+          metadata: {
+            provider_name: 'Google',
+            raw: 'upstream rejected image Bearer sk-or-v1-secret1234567890',
+          },
+        },
+      }),
+      { status: 502, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '识别图片成绩',
+          images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
+          thinkingLevel: 'low',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 502);
+    assert.equal(failCalls, 2);
+    const json = (await res.json()) as { error: string };
+    assert.ok(json.error.includes('Google'));
+    assert.ok(json.error.includes('upstream rejected image'));
+    assert.equal(json.error.includes('secret1234567890'), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. HTTP 200 JSON containing error + reasoning unsupported retries once without reasoning field
+  const reasoningBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    reasoningBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+    if (reasoningBodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'Provider returned error',
+            metadata: {
+              provider_name: 'NVIDIA',
+              raw: 'reasoning effort none is not supported by this provider',
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ summary: '已兼容关闭推理', actions: [] }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '识别图片成绩',
+          images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
+          thinkingLevel: 'none',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(reasoningBodies.length, 2);
+    assert.deepEqual(reasoningBodies[0].reasoning, { effort: 'none' });
+    assert.equal('reasoning' in reasoningBodies[1], false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 4. In-stream SSE error on image request retries transparently before returning error
+  let sseCalls = 0;
+  globalThis.fetch = async () => {
+    sseCalls += 1;
+    const encoder = new TextEncoder();
+    const lines =
+      sseCalls === 1
+        ? [
+            `data: ${JSON.stringify({
+              error: {
+                code: 503,
+                message: 'Provider returned error',
+                metadata: { provider_name: 'NVIDIA', raw: 'upstream overloaded' },
+              },
+            })}\n\n`,
+          ]
+        : [
+            `data: ${JSON.stringify({
+              model: 'google/gemma-4-31b-it:free',
+              choices: [{ delta: { content: JSON.stringify({ summary: 'SSE回退成功', actions: [] }) } }],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ];
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const l of lines) controller.enqueue(encoder.encode(l));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  };
+
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '识别图片成绩',
+          images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
+          thinkingLevel: 'low',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 200);
+    const sseText = await res.text();
+    assert.equal(sseCalls, 2);
+    assert.ok(sseText.includes('SSE回退成功'));
+    assert.ok(sseText.includes('google/gemma-4-31b-it:free'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('AI mode proposes, normalizes, validates, and atomically applies set_cell_color actions', async () => {
+  const { db, tables } = createMockD1({
+    initialStudents: [
+      {
+        id: 1,
+        name: '林思雨',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1000,
+      },
+      {
+        id: 2,
+        name: '张子涵',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1001,
+      },
+    ],
+  });
+  tables.quizzes.push({
+    id: 10,
+    title: '第1次测验',
+    quiz_date: '2026-10-01',
+    max_score: 100,
+    created_at: 2000,
+  });
+  tables.scores.push(
+    { id: 1, student_id: 1, quiz_id: 10, score: 85, cell_color: 'sky', updated_at: 2000 },
+    { id: 2, student_id: 2, quiz_id: 10, score: 92, cell_color: 'amber', updated_at: 2000 },
+  );
+
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+  };
+  const teacherToken = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(teacherToken)}` };
+
+  const originalFetch = globalThis.fetch;
+  let capturedUserPromptText = '';
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as {
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    const lastUser = body.messages[body.messages.length - 1];
+    const parts = Array.isArray(lastUser.content)
+      ? (lastUser.content as Array<{ type: string; text?: string }>)
+      : [];
+    capturedUserPromptText = parts.find((p) => p.type === 'text')?.text ?? '';
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: '拟将林思雨改分为 95 并标红，同时清除张子涵单元格颜色，并新增陈明且标绿。',
+                actions: [
+                  { type: 'add_student', name: '陈明' },
+                  {
+                    type: 'upsert_score',
+                    studentId: '1',
+                    quizId: '10',
+                    studentName: '林思雨',
+                    quizTitle: '第1次测验',
+                    oldScore: 85,
+                    newScore: 95,
+                  },
+                  {
+                    type: 'set_cell_color',
+                    studentId: '1',
+                    quizId: '10',
+                    studentName: '林思雨',
+                    quizTitle: '第1次测验',
+                    oldColor: 'wrong', // server must overwrite with authoritative 'sky'
+                    newColor: 'rose',
+                  },
+                  {
+                    type: 'set_cell_color',
+                    studentId: '2',
+                    quizId: '10',
+                    studentName: '张子涵',
+                    quizTitle: '第1次测验',
+                    newColor: 'clear', // normalized to null
+                  },
+                  {
+                    type: 'set_cell_color',
+                    tempStudentName: '陈明',
+                    quizId: '10',
+                    studentName: '陈明',
+                    quizTitle: '第1次测验',
+                    newColor: 'emerald',
+                  },
+                  {
+                    type: 'set_cell_color',
+                    studentId: '1',
+                    quizId: '10',
+                    studentName: '林思雨',
+                    quizTitle: '第1次测验',
+                    newColor: 'invalid-color', // must be dropped
+                  },
+                  {
+                    type: 'set_cell_color',
+                    studentId: '1',
+                    quizId: '10',
+                    studentName: '林思雨',
+                    quizTitle: '第1次测验',
+                    newColor: 'sky', // no-op against authoritative 'sky', must be dropped
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  let actions: Array<Record<string, unknown>> = [];
+  try {
+    const res = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: '把林思雨改为95分并标红，清除张子涵颜色，新增陈明标绿',
+          thinkingLevel: 'low',
+        }),
+      }),
+      env,
+    });
+    assert.equal(res.status, 200);
+    // Snapshot sent to OpenRouter includes current cellColor
+    assert.ok(capturedUserPromptText.includes('"cellColor":"sky"'));
+    assert.ok(capturedUserPromptText.includes('"cellColor":"amber"'));
+
+    const json = (await res.json()) as {
+      ok: boolean;
+      actions: Array<Record<string, unknown>>;
+    };
+    assert.equal(json.ok, true);
+    actions = json.actions;
+    assert.equal(actions.length, 5);
+    assert.equal(actions[2].type, 'set_cell_color');
+    assert.equal(actions[2].oldColor, 'sky');
+    assert.equal(actions[2].newColor, 'rose');
+    assert.equal(actions[3].oldColor, 'amber');
+    assert.equal(actions[3].newColor, null);
+    assert.equal(actions[4].newColor, 'emerald');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // Reject invalid color directly sent to apply-edits
+  const badColorRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [
+          {
+            type: 'set_cell_color',
+            studentId: '1',
+            quizId: '10',
+            studentName: '林思雨',
+            quizTitle: '第1次测验',
+            oldColor: 'sky',
+            newColor: 'url(evil)',
+          },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(badColorRes.status, 400);
+
+  // Reject setting color on a student being deleted in the same batch
+  const conflictRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actions: [
+          { type: 'delete_student', studentId: '2', studentName: '张子涵' },
+          {
+            type: 'set_cell_color',
+            studentId: '2',
+            quizId: '10',
+            studentName: '张子涵',
+            quizTitle: '第1次测验',
+            oldColor: 'amber',
+            newColor: 'violet',
+          },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(conflictRes.status, 400);
+
+  // Apply valid batch atomically
+  const applyRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actions }),
+    }),
+    env,
+  });
+  assert.equal(applyRes.status, 200);
+  const applyJson = (await applyRes.json()) as {
+    ok: boolean;
+    appliedCount: number;
+    updatedCellColors: number;
+  };
+  assert.equal(applyJson.ok, true);
+  assert.equal(applyJson.appliedCount, 5);
+  assert.equal(applyJson.updatedCellColors, 3);
+
+  const chen = tables.students.find((s) => s.name === '陈明')!;
+  assert.ok(chen);
+  const row1 = tables.scores.find((s) => s.student_id === 1 && s.quiz_id === 10)!;
+  const row2 = tables.scores.find((s) => s.student_id === 2 && s.quiz_id === 10)!;
+  const row3 = tables.scores.find((s) => s.student_id === chen.id && s.quiz_id === 10)!;
+
+  assert.equal(row1.score, 95);
+  assert.equal(row1.cell_color, 'rose');
+  assert.equal(row2.score, 92);
+  assert.equal(row2.cell_color, null);
+  assert.equal(row3.score, null);
+  assert.equal(row3.cell_color, 'emerald');
+});
+
+
+

@@ -5,6 +5,7 @@ import {
   buildAiDiffMatrix,
   calculateDiffColumnAverage,
   calculateDiffRowAverage,
+  updateCellColorInActions,
   updateCellScoreInActions,
 } from './aiDiff';
 
@@ -218,5 +219,73 @@ test('buildAiDiffMatrix handles delete_student and delete_quiz cleanly and exclu
     99,
   );
   assert.equal(unchanged.length, 2);
+});
+
+test('buildAiDiffMatrix and updateCellColorInActions track cell color changes independently of scores', () => {
+  const coloredQuizzes: Quiz[] = [
+    {
+      ...baseQuizzes[0],
+      cellColors: { '1': 'sky' },
+    },
+  ];
+
+  const actions: AiAction[] = [
+    { type: 'add_student', name: '陈明' },
+    {
+      type: 'set_cell_color',
+      studentId: '1',
+      quizId: '10',
+      studentName: '林思雨',
+      quizTitle: '第1次测验',
+      oldColor: 'sky',
+      newColor: 'rose',
+    },
+    {
+      type: 'set_cell_color',
+      tempStudentName: '陈明',
+      quizId: '10',
+      studentName: '陈明',
+      quizTitle: '第1次测验',
+      oldColor: null,
+      newColor: 'emerald',
+    },
+  ];
+
+  const matrix = buildAiDiffMatrix(baseStudents, coloredQuizzes, actions);
+  assert.equal(matrix.changedCellCount, 0);
+  assert.equal(matrix.changedColorCellCount, 2);
+
+  const cell1 = matrix.cells['stu:1']['quiz:10'];
+  assert.equal(cell1.oldColor, 'sky');
+  assert.equal(cell1.newColor, 'rose');
+  assert.equal(cell1.hasColorDiff, true);
+  assert.equal(cell1.hasScoreDiff, false);
+  assert.equal(cell1.hasDiff, true);
+  assert.equal(cell1.status, 'changed');
+
+  const cellNew = matrix.cells['new_stu:陈明']['quiz:10'];
+  assert.equal(cellNew.newColor, 'emerald');
+  assert.equal(cellNew.hasColorDiff, true);
+
+  // Tweaking existing color updates in place
+  const row1 = matrix.rows.find((r) => r.studentId === '1')!;
+  const col1 = matrix.columns[0];
+  const updated = updateCellColorInActions(actions, coloredQuizzes, row1, col1, 'amber');
+  assert.equal(updated.length, 3);
+  const updatedAction = updated.find((a) => a.type === 'set_cell_color' && a.studentId === '1');
+  assert.ok(updatedAction && updatedAction.type === 'set_cell_color');
+  assert.equal(updatedAction.newColor, 'amber');
+
+  // Reverting color to baseline ('sky') removes the no-op action
+  const reverted = updateCellColorInActions(updated, coloredQuizzes, row1, col1, 'sky');
+  assert.equal(reverted.length, 2);
+
+  // Clearing baseline color ('sky' -> null) creates a clear action
+  const cleared = updateCellColorInActions(reverted, coloredQuizzes, row1, col1, null);
+  assert.equal(cleared.length, 3);
+  const clearAction = cleared.find((a) => a.type === 'set_cell_color' && a.studentId === '1');
+  assert.ok(clearAction && clearAction.type === 'set_cell_color');
+  assert.equal(clearAction.oldColor, 'sky');
+  assert.equal(clearAction.newColor, null);
 });
 

@@ -3,7 +3,7 @@ import type { AiImageAttachment } from '../types/gradebook';
 export const AI_MAX_IMAGES = 4;
 export const AI_MAX_IMAGE_EDGE = 1600;
 export const AI_IMAGE_JPEG_QUALITY = 0.82;
-export const AI_MAX_COMPRESSED_BYTES = 3.5 * 1024 * 1024;
+export const AI_MAX_COMPRESSED_BYTES = 1.5 * 1024 * 1024;
 export const AI_ACCEPTED_MIME_TYPES = new Set([
   'image/jpeg',
   'image/png',
@@ -85,9 +85,9 @@ export async function compressImageFile(file: File): Promise<AiImageAttachment> 
 
   // Progressively shrink if still over limit
   let attempts = 0;
-  while (compressedSize > AI_MAX_COMPRESSED_BYTES && attempts < 4) {
+  while (compressedSize > AI_MAX_COMPRESSED_BYTES && attempts < 5) {
     attempts += 1;
-    quality = Math.max(0.5, quality - 0.12);
+    quality = Math.max(0.5, quality - 0.1);
     targetWidth = Math.max(400, Math.round(targetWidth * 0.8));
     targetHeight = Math.max(400, Math.round(targetHeight * 0.8));
     dataUrl = drawAndEncode(targetWidth, targetHeight, quality);

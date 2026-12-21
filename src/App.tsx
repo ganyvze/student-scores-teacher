@@ -1330,6 +1330,7 @@ function GradebookApp() {
             students={activeStudents}
             quizzes={sortedQuizzes}
             storageMode={storageMode === 'cloudflare' ? 'cloudflare' : 'local'}
+            resolvedTheme={resolvedTheme}
             onApplyActions={handleApplyAiActions}
             onAuthExpired={() => setAuthenticated(false)}
             onExit={() => setActiveTab('gradebook')}

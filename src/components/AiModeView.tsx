@@ -63,6 +63,7 @@ interface AiModeViewProps {
   students: Student[];
   quizzes: Quiz[];
   storageMode: 'cloudflare' | 'local';
+  resolvedTheme?: 'light' | 'dark';
   onApplyActions: (actions: AiAction[]) => Promise<AiApplyResponse | null>;
   onAuthExpired: () => void;
   onExit: () => void;
@@ -212,6 +213,7 @@ export function AiModeView({
   students,
   quizzes,
   storageMode,
+  resolvedTheme = 'light',
   onApplyActions,
   onAuthExpired,
   onExit,
@@ -445,8 +447,10 @@ export function AiModeView({
   async function handleSend() {
     const trimmed = prompt.trim();
     if (submitting || compressing) return;
-    if (!trimmed && images.length === 0) {
-      setComposerError('请输入修改指令或上传图片');
+    if (!trimmed) {
+      setComposerError(
+        images.length > 0 ? '请同时输入修改指令后再发送图片' : '请输入修改指令',
+      );
       return;
     }
 
@@ -460,7 +464,7 @@ export function AiModeView({
     const userMsg: AiChatMessage = {
       id: `user_${Date.now()}`,
       role: 'user',
-      text: trimmed || '请识别图片中的成绩信息并生成修改提案。',
+      text: trimmed,
       images: attached.map((img) => ({
         id: img.id,
         name: img.name,
@@ -602,6 +606,9 @@ export function AiModeView({
   function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
+      if (!prompt.trim()) {
+        return;
+      }
       void handleSend();
     }
   }
@@ -667,6 +674,7 @@ export function AiModeView({
         actions={activeReviewMessage.actions}
         status={activeReviewMessage.proposalStatus ?? 'pending'}
         applying={applyingMessageId === activeReviewMessage.id}
+        resolvedTheme={resolvedTheme}
         errorMessage={
           applyError?.messageId === activeReviewMessage.id ? applyError.text : null
         }
@@ -968,7 +976,13 @@ export function AiModeView({
             ref={textareaRef}
             rows={2}
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setPrompt(nextVal);
+              if (composerError && nextVal.trim()) {
+                setComposerError(null);
+              }
+            }}
             onKeyDown={handleTextareaKeyDown}
             onPaste={handlePaste}
             disabled={submitting}
@@ -1032,9 +1046,7 @@ export function AiModeView({
 
             <button
               type="button"
-              disabled={
-                submitting || compressing || (!prompt.trim() && images.length === 0)
-              }
+              disabled={submitting || compressing || !prompt.trim()}
               onClick={() => void handleSend()}
               aria-label="发送指令"
               className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors shrink-0"

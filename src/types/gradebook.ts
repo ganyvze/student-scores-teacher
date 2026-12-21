@@ -203,6 +203,18 @@ export interface DeleteScoreAction {
   oldScore: number | null;
 }
 
+export interface SetCellColorAction {
+  type: 'set_cell_color';
+  studentId?: string | null;
+  tempStudentName?: string | null;
+  quizId?: string | null;
+  tempQuizKey?: string | null;
+  studentName: string;
+  quizTitle: string;
+  oldColor: string | null;
+  newColor: string | null;
+}
+
 export type AiAction =
   | AddStudentAction
   | RenameStudentAction
@@ -211,7 +223,8 @@ export type AiAction =
   | UpdateQuizAction
   | DeleteQuizAction
   | UpsertScoreAction
-  | DeleteScoreAction;
+  | DeleteScoreAction
+  | SetCellColorAction;
 
 export interface AiProposalResponse {
   ok: boolean;
@@ -233,6 +246,7 @@ export interface AiApplyResponse {
   deletedQuizzes: number;
   upsertedScores: number;
   deletedScores: number;
+  updatedCellColors?: number;
 }
 
 export interface AiImageAttachment {

@@ -104,6 +104,14 @@ export function getCellColorHex(
   return normalized;
 }
 
+export function getCellColorLabel(color: string | null | undefined): string {
+  const normalized = normalizeCellColor(color);
+  if (!normalized) return '无颜色';
+  const preset = PRESET_BY_ID.get(normalized);
+  if (preset) return preset.label;
+  return normalized.toUpperCase();
+}
+
 /**
  * Generates a semi-transparent frosted-glass cell background that preserves
  * crisp readability for primary/secondary text across both light and dark modes.

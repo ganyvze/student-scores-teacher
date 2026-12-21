@@ -1,12 +1,20 @@
-import { useMemo, useState, type KeyboardEvent } from 'react';
-import { ArrowLeft, Check, Loader2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { ArrowLeft, Check, Loader2, X } from 'lucide-react';
 import type { AiAction, AiProposalStatus, Quiz, Student } from '../types/gradebook';
 import { parseScoreInput } from '../utils/gradebookLogic';
+import {
+  CELL_COLOR_PRESETS,
+  buildFrostedCellStyle,
+  clampContextMenuPosition,
+  getCellColorHex,
+  getCellColorLabel,
+} from '../utils/cellColors';
 import {
   buildAiDiffMatrix,
   calculateDiffColumnAverage,
   calculateDiffRowAverage,
   formatDiffScore,
+  updateCellColorInActions,
   updateCellScoreInActions,
   type DiffQuizColumn,
   type DiffStudentRow,
@@ -18,6 +26,7 @@ interface AiDiffApprovalViewProps {
   actions: AiAction[];
   status: AiProposalStatus;
   applying: boolean;
+  resolvedTheme?: 'light' | 'dark';
   errorMessage: string | null;
   onChangeActions: (nextActions: AiAction[]) => void;
   onBack: () => void;
@@ -32,12 +41,23 @@ interface EditingDiffCell {
   error: string | null;
 }
 
+interface ColorMenuState {
+  row: DiffStudentRow;
+  col: DiffQuizColumn;
+  left: number;
+  top: number;
+}
+
+const COLOR_MENU_WIDTH = 228;
+const COLOR_MENU_HEIGHT = 92;
+
 export function AiDiffApprovalView({
   students,
   quizzes,
   actions,
   status,
   applying,
+  resolvedTheme = 'light',
   errorMessage,
   onChangeActions,
   onBack,
@@ -45,7 +65,26 @@ export function AiDiffApprovalView({
   onApprove,
 }: AiDiffApprovalViewProps) {
   const [editingCell, setEditingCell] = useState<EditingDiffCell | null>(null);
+  const [colorMenu, setColorMenu] = useState<ColorMenuState | null>(null);
+  const colorMenuRef = useRef<HTMLDivElement | null>(null);
   const readOnly = status !== 'pending' || applying;
+
+  useEffect(() => {
+    if (!colorMenu) return;
+    function handleOutsideClick(e: globalThis.MouseEvent) {
+      if (colorMenuRef.current && colorMenuRef.current.contains(e.target as Node)) return;
+      setColorMenu(null);
+    }
+    function handleEsc(e: globalThis.KeyboardEvent) {
+      if (e.key === 'Escape') setColorMenu(null);
+    }
+    window.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [colorMenu]);
 
   const matrix = useMemo(
     () => buildAiDiffMatrix(students, quizzes, actions),
@@ -83,6 +122,38 @@ export function AiDiffApprovalView({
       parsed.value,
     );
     setEditingCell(null);
+    onChangeActions(nextActions);
+  }
+
+  function handleCellContextMenu(
+    row: DiffStudentRow,
+    col: DiffQuizColumn,
+    e: ReactMouseEvent<HTMLElement>,
+  ) {
+    if (readOnly || row.isDeleted || col.isDeleted) return;
+    e.preventDefault();
+    const pos = clampContextMenuPosition(
+      e.clientX,
+      e.clientY,
+      COLOR_MENU_WIDTH,
+      COLOR_MENU_HEIGHT,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    setEditingCell(null);
+    setColorMenu({ row, col, left: pos.left, top: pos.top });
+  }
+
+  function handleSelectCellColor(nextColor: string | null) {
+    if (!colorMenu) return;
+    const nextActions = updateCellColorInActions(
+      actions,
+      quizzes,
+      colorMenu.row,
+      colorMenu.col,
+      nextColor,
+    );
+    setColorMenu(null);
     onChangeActions(nextActions);
   }
 
@@ -127,6 +198,7 @@ export function AiDiffApprovalView({
             <p className="text-xs text-[var(--text-muted)] truncate">
               {[
                 matrix.changedCellCount > 0 ? `成绩变动 ${matrix.changedCellCount} 处` : null,
+                matrix.changedColorCellCount > 0 ? `颜色变动 ${matrix.changedColorCellCount} 处` : null,
                 newStudentCount > 0 ? `新增学生 ${newStudentCount} 人` : null,
                 renamedStudentCount > 0 ? `改名 ${renamedStudentCount} 人` : null,
                 deletedStudentCount > 0 ? `删除学生 ${deletedStudentCount} 人` : null,
@@ -135,7 +207,7 @@ export function AiDiffApprovalView({
                 deletedQuizCount > 0 ? `删除小测 ${deletedQuizCount} 次` : null,
               ]
                 .filter(Boolean)
-                .join(' · ') || '点击任意单元格可手动微调新分数'}
+                .join(' · ') || '点击单元格微调分数，右键设置颜色'}
             </p>
           </div>
         </div>
@@ -422,15 +494,21 @@ export function AiDiffApprovalView({
                           !isRowOrColDeleted &&
                           editingCell?.rowKey === row.rowKey &&
                           editingCell?.colKey === col.colKey;
+                        const frostedStyle = !isRowOrColDeleted
+                          ? buildFrostedCellStyle(cell?.newColor, resolvedTheme)
+                          : undefined;
+                        const oldColorHex = getCellColorHex(cell?.oldColor, resolvedTheme);
+                        const newColorHex = getCellColorHex(cell?.newColor, resolvedTheme);
 
                         return (
                           <td
                             key={col.colKey}
+                            onContextMenu={(e) => handleCellContextMenu(row, col, e)}
                             className="px-2 py-1.5 text-right border-b border-r border-[var(--border-subtle)] font-mono-num"
                             style={
                               isRowOrColDeleted
                                 ? { backgroundColor: 'var(--danger-bg)' }
-                                : cell?.hasDiff
+                                : cell?.hasScoreDiff && !frostedStyle
                                   ? { backgroundColor: 'var(--delta-up-bg)' }
                                   : undefined
                             }
@@ -486,13 +564,39 @@ export function AiDiffApprovalView({
                                 type="button"
                                 disabled={readOnly}
                                 onClick={() => startEditCell(row, col)}
-                                className={`w-full h-8 px-2 rounded-md inline-flex items-center justify-end gap-2 text-sm transition-colors ${
+                                style={frostedStyle}
+                                className={`w-full h-8 px-2 rounded-md inline-flex items-center justify-end gap-1.5 text-sm transition-colors ${
                                   readOnly
                                     ? 'cursor-default'
-                                    : 'hover:bg-[var(--bg-subtle)] cursor-pointer'
+                                    : frostedStyle
+                                      ? 'cursor-pointer hover:brightness-95'
+                                      : 'hover:bg-[var(--bg-subtle)] cursor-pointer'
                                 }`}
                               >
-                                {cell?.hasDiff ? (
+                                {cell?.hasColorDiff && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 mr-auto shrink-0"
+                                    aria-label={`颜色从${getCellColorLabel(cell.oldColor)}改为${getCellColorLabel(cell.newColor)}`}
+                                  >
+                                    {oldColorHex && (
+                                      <span
+                                        className="w-2 h-2 rounded-full border border-black/15 opacity-55"
+                                        style={{ backgroundColor: oldColorHex }}
+                                      />
+                                    )}
+                                    {newColorHex ? (
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full border border-white/80 shadow-xs"
+                                        style={{ backgroundColor: newColorHex }}
+                                      />
+                                    ) : (
+                                      <span className="inline-flex items-center justify-center w-3 h-3 rounded-full border border-[var(--border-default)] bg-[var(--bg-card)] text-[var(--text-faint)]">
+                                        <X className="w-2 h-2" />
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                                {cell?.hasScoreDiff ? (
                                   <>
                                     <span className="line-through text-[var(--text-faint)] text-xs">
                                       {formatDiffScore(cell.oldScore)}
@@ -538,6 +642,61 @@ export function AiDiffApprovalView({
           </table>
         </div>
       </div>
+
+      {colorMenu && (
+        <div
+          ref={colorMenuRef}
+          role="menu"
+          aria-label="设置审批单元格颜色"
+          className="fixed z-50 rounded-xl border border-[var(--border-default)] p-2.5 shadow-xl"
+          style={{
+            left: colorMenu.left,
+            top: colorMenu.top,
+            width: COLOR_MENU_WIDTH,
+            backgroundColor:
+              resolvedTheme === 'dark' ? 'rgba(24, 24, 27, 0.92)' : 'rgba(255, 255, 255, 0.92)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 mb-2 px-0.5">
+            <span className="text-[11px] font-medium text-[var(--text-muted)] truncate">
+              {colorMenu.row.displayName} · {colorMenu.col.title}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-1.5">
+            {CELL_COLOR_PRESETS.map((preset) => {
+              const activeColor = matrix.cells[colorMenu.row.rowKey]?.[colorMenu.col.colKey]?.newColor;
+              const isSelected = activeColor === preset.id;
+              const swatch = resolvedTheme === 'dark' ? preset.swatchDark : preset.swatchLight;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleSelectCellColor(preset.id)}
+                  aria-label={preset.label}
+                  className="w-6 h-6 rounded-full border transition-transform flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: swatch,
+                    borderColor: isSelected ? 'var(--text-primary)' : 'rgba(0,0,0,0.12)',
+                    transform: isSelected ? 'scale(1.12)' : undefined,
+                  }}
+                >
+                  {isSelected && <Check className="w-3 h-3 text-white drop-shadow-sm" />}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => handleSelectCellColor(null)}
+              aria-label="清除颜色"
+              className="w-6 h-6 rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-muted)] flex items-center justify-center shrink-0"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
