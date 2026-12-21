@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AiChatMessage } from '../types/gradebook';
 import {
+  AI_CHAT_STORAGE_KEY,
   appendNewTopicDivider,
   canStartNewTopic,
   deleteTurnFromMessages,
   extractAiContextHistory,
   formatAiMessageTime,
+  getAiChatStorageKey,
   groupMessagesIntoTurns,
 } from './aiChatStorage';
 
@@ -129,3 +131,11 @@ test('formatAiMessageTime formats same-day, same-year, and cross-year timestamps
   assert.equal(formatAiMessageTime(sameYear, now), '9/2 14:08');
   assert.equal(formatAiMessageTime(prevYear, now), '2025/12/31 23:59');
 });
+
+test('getAiChatStorageKey isolates AI conversation storage per classId', () => {
+  assert.equal(getAiChatStorageKey('1'), `${AI_CHAT_STORAGE_KEY}_1`);
+  assert.equal(getAiChatStorageKey(' 2 '), `${AI_CHAT_STORAGE_KEY}_2`);
+  assert.notEqual(getAiChatStorageKey('1'), getAiChatStorageKey('2'));
+  assert.equal(getAiChatStorageKey(''), AI_CHAT_STORAGE_KEY);
+});
+

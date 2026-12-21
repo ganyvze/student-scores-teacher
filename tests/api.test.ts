@@ -14,8 +14,15 @@ import {
   type Env,
 } from '../functions/api/[[route]]';
 
+interface ClassRecord {
+  id: number;
+  name: string;
+  created_at: number | null;
+}
+
 interface StudentRecord {
   id: number;
+  class_id?: number | null;
   name: string;
   parent_code_hash: string | null;
   parent_code_salt: string | null;
@@ -30,6 +37,7 @@ interface StudentRecord {
 
 interface QuizRecord {
   id: number;
+  class_id?: number | null;
   title: string;
   quiz_date: string;
   max_score: number;
@@ -59,6 +67,7 @@ interface AppSettingRecord {
 }
 
 interface MemoryTables {
+  classes: ClassRecord[];
   students: StudentRecord[];
   quizzes: QuizRecord[];
   scores: ScoreRecord[];
@@ -68,13 +77,16 @@ interface MemoryTables {
 
 function createMockD1(options?: {
   legacyStudentColumns?: string[];
+  legacyQuizColumns?: string[];
   legacyScoreColumns?: string[];
+  initialClasses?: ClassRecord[];
   initialStudents?: StudentRecord[];
 }): {
   db: D1Database;
   schemaStatements: string[];
   alterStatements: string[];
   studentColumns: Set<string>;
+  quizColumns: Set<string>;
   scoreColumns: Set<string>;
   tables: MemoryTables;
 } {
@@ -83,6 +95,7 @@ function createMockD1(options?: {
   const studentColumns = new Set<string>(
     options?.legacyStudentColumns ?? [
       'id',
+      'class_id',
       'name',
       'parent_code_hash',
       'parent_code_salt',
@@ -95,6 +108,9 @@ function createMockD1(options?: {
       'created_at',
     ],
   );
+  const quizColumns = new Set<string>(
+    options?.legacyQuizColumns ?? ['id', 'class_id', 'title', 'quiz_date', 'max_score', 'created_at'],
+  );
   const scoreColumns = new Set<string>(
     options?.legacyScoreColumns ?? [
       'id',
@@ -106,12 +122,20 @@ function createMockD1(options?: {
     ],
   );
   const tables: MemoryTables = {
-    students: options?.initialStudents ? options.initialStudents.map((s) => ({ ...s })) : [],
+    classes: options?.initialClasses ? options.initialClasses.map((c) => ({ ...c })) : [],
+    students: options?.initialStudents
+      ? options.initialStudents.map((s) => ({
+          ...s,
+          class_id: s.class_id === undefined ? 1 : s.class_id,
+        }))
+      : [],
     quizzes: [],
     scores: [],
     login_attempts: [],
     app_settings: [],
   };
+  let nextClassId =
+    tables.classes.reduce((max, c) => Math.max(max, c.id), 0) + 1;
   let nextStudentId =
     tables.students.reduce((max, s) => Math.max(max, s.id), 0) + 1;
   let nextQuizId = 1;
@@ -133,6 +157,13 @@ function createMockD1(options?: {
         };
       }
 
+      if (normalized === 'PRAGMA table_info(quizzes)') {
+        return {
+          success: true,
+          results: Array.from(quizColumns).map((name) => ({ name })),
+        };
+      }
+
       if (normalized === 'PRAGMA table_info(scores)') {
         return {
           success: true,
@@ -147,10 +178,78 @@ function createMockD1(options?: {
         return { success: true, results: [] };
       }
 
+      const alterQuizMatch = normalized.match(/^ALTER TABLE quizzes ADD COLUMN (\w+) /);
+      if (alterQuizMatch) {
+        alterStatements.push(normalized);
+        quizColumns.add(alterQuizMatch[1]);
+        return { success: true, results: [] };
+      }
+
       const alterScoreMatch = normalized.match(/^ALTER TABLE scores ADD COLUMN (\w+) /);
       if (alterScoreMatch) {
         alterStatements.push(normalized);
         scoreColumns.add(alterScoreMatch[1]);
+        return { success: true, results: [] };
+      }
+
+      // classes
+      if (normalized === 'SELECT id, name, created_at FROM classes ORDER BY id ASC') {
+        return {
+          success: true,
+          results: [...tables.classes].sort((a, b) => a.id - b.id).map((c) => ({ ...c })),
+        };
+      }
+
+      if (normalized === 'SELECT id FROM classes WHERE TRIM(name) = ?') {
+        const found = tables.classes.find((c) => c.name.trim() === params[0]);
+        return { success: true, results: found ? [{ id: found.id }] : [] };
+      }
+
+      if (normalized === 'SELECT id FROM classes WHERE TRIM(name) = ? AND id != ?') {
+        const [name, excludeId] = params as [string, number];
+        const found = tables.classes.find(
+          (c) => c.name.trim() === name && c.id !== Number(excludeId),
+        );
+        return { success: true, results: found ? [{ id: found.id }] : [] };
+      }
+
+      if (normalized === 'INSERT INTO classes (name, created_at) VALUES (?, ?)') {
+        const [name, createdAt] = params as [string, number];
+        const id = nextClassId++;
+        tables.classes.push({ id, name, created_at: createdAt });
+        return { success: true, results: [], meta: { last_row_id: id } };
+      }
+
+      if (normalized === 'UPDATE classes SET name = ? WHERE id = ?') {
+        const [name, id] = params as [string, number];
+        const found = tables.classes.find((c) => c.id === Number(id));
+        if (found) found.name = name;
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'DELETE FROM classes WHERE id = ?') {
+        const id = Number(params[0]);
+        tables.classes = tables.classes.filter((c) => c.id !== id);
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'UPDATE students SET class_id = ? WHERE class_id IS NULL') {
+        const classId = Number(params[0]);
+        for (const s of tables.students) {
+          if (s.class_id === null || s.class_id === undefined) {
+            s.class_id = classId;
+          }
+        }
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'UPDATE quizzes SET class_id = ? WHERE class_id IS NULL') {
+        const classId = Number(params[0]);
+        for (const q of tables.quizzes) {
+          if (q.class_id === null || q.class_id === undefined) {
+            q.class_id = classId;
+          }
+        }
         return { success: true, results: [] };
       }
 
@@ -205,7 +304,32 @@ function createMockD1(options?: {
       }
 
       // students SELECTs
-      if (normalized.startsWith('SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students')) {
+      if (
+        normalized.startsWith(
+          'SELECT id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students WHERE class_id = ?',
+        )
+      ) {
+        const classId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
+            .sort((a, b) => {
+              const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return cmp !== 0 ? cmp : a.id - b.id;
+            })
+            .map((s) => ({ ...s, class_id: s.class_id ?? 1 })),
+        };
+      }
+
+      if (
+        normalized.startsWith(
+          'SELECT id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students',
+        ) ||
+        normalized.startsWith(
+          'SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at FROM students',
+        )
+      ) {
         return {
           success: true,
           results: [...tables.students]
@@ -213,14 +337,20 @@ function createMockD1(options?: {
               const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
               return cmp !== 0 ? cmp : a.id - b.id;
             })
-            .map((s) => ({ ...s })),
+            .map((s) => ({ ...s, class_id: s.class_id ?? 1 })),
         };
       }
 
-      if (normalized.startsWith('SELECT id, name, parent_code_salt, qr_token_hash, qr_token_enc FROM students')) {
+      if (
+        normalized.startsWith(
+          'SELECT id, name, parent_code_salt, qr_token_hash, qr_token_enc FROM students WHERE class_id = ?',
+        )
+      ) {
+        const classId = Number(params[0]);
         return {
           success: true,
-          results: [...tables.students]
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
             .sort((a, b) => {
               const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
               return cmp !== 0 ? cmp : a.id - b.id;
@@ -256,12 +386,13 @@ function createMockD1(options?: {
         };
       }
 
-      if (normalized.startsWith('SELECT id, name, code_version FROM students WHERE parent_code_hash IS NULL')) {
+      if (normalized.startsWith('SELECT id, name, code_version FROM students WHERE class_id = ? AND (parent_code_hash IS NULL')) {
+        const classId = Number(params[0]);
         const filtered = tables.students
           .filter(
             (s) =>
-              !s.parent_code_hash ||
-              !s.parent_code_salt,
+              (s.class_id ?? 1) === classId &&
+              (!s.parent_code_hash || !s.parent_code_salt),
           )
           .sort((a, b) => {
             const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
@@ -271,19 +402,58 @@ function createMockD1(options?: {
         return { success: true, results: filtered };
       }
 
-      if (normalized === 'SELECT name FROM students') {
-        return { success: true, results: tables.students.map((s) => ({ name: s.name })) };
-      }
-
-      if (normalized === 'SELECT id, name FROM students' || normalized.startsWith('SELECT id, name FROM students ORDER BY')) {
+      if (normalized === 'SELECT name FROM students WHERE class_id = ?') {
+        const classId = Number(params[0]);
         return {
           success: true,
-          results: [...tables.students]
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
+            .map((s) => ({ name: s.name })),
+        };
+      }
+
+      if (normalized === 'SELECT id FROM students WHERE class_id = ?') {
+        const classId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
+            .map((s) => ({ id: s.id })),
+        };
+      }
+
+      if (
+        normalized === 'SELECT id, name FROM students WHERE class_id = ?' ||
+        normalized.startsWith('SELECT id, name FROM students WHERE class_id = ? ORDER BY')
+      ) {
+        const classId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
             .sort((a, b) => {
               const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
               return cmp !== 0 ? cmp : a.id - b.id;
             })
             .map((s) => ({ id: s.id, name: s.name })),
+        };
+      }
+
+      if (
+        normalized.startsWith(
+          'SELECT id, name, created_at FROM students WHERE class_id = ? ORDER BY',
+        )
+      ) {
+        const classId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.students
+            .filter((s) => (s.class_id ?? 1) === classId)
+            .sort((a, b) => {
+              const cmp = (a.created_at ?? 0) - (b.created_at ?? 0);
+              return cmp !== 0 ? cmp : a.id - b.id;
+            })
+            .map((s) => ({ id: s.id, name: s.name, created_at: s.created_at })),
         };
       }
 
@@ -313,20 +483,39 @@ function createMockD1(options?: {
         };
       }
 
-      if (normalized === 'SELECT id FROM students WHERE TRIM(name) = ? AND id != ?') {
-        const [name, excludeId] = params as [string, number];
+      if (normalized === 'SELECT id, class_id FROM students WHERE id = ?') {
+        const found = tables.students.find((s) => s.id === Number(params[0]));
+        return {
+          success: true,
+          results: found ? [{ id: found.id, class_id: found.class_id ?? 1 }] : [],
+        };
+      }
+
+      if (normalized === 'SELECT id FROM students WHERE class_id = ? AND TRIM(name) = ? AND id != ?') {
+        const [classId, name, excludeId] = params as [number, string, number];
         const found = tables.students.find(
-          (s) => s.name.trim() === name && s.id !== Number(excludeId),
+          (s) =>
+            (s.class_id ?? 1) === Number(classId) &&
+            s.name.trim() === name &&
+            s.id !== Number(excludeId),
         );
         return { success: true, results: found ? [{ id: found.id }] : [] };
       }
 
       // students INSERT/UPDATE/DELETE
-      if (normalized.startsWith('INSERT INTO students ( name, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES') || normalized.startsWith('INSERT INTO students (name, parent_enabled, code_version, failed_attempts, created_at) VALUES')) {
-        const [name, createdAt] = params as [string, number];
+      if (
+        normalized.startsWith(
+          'INSERT INTO students ( class_id, name, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES',
+        ) ||
+        normalized.startsWith(
+          'INSERT INTO students (class_id, name, parent_enabled, code_version, failed_attempts, created_at) VALUES',
+        )
+      ) {
+        const [classId, name, createdAt] = params as [number, string, number];
         const id = nextStudentId++;
         tables.students.push({
           id,
+          class_id: Number(classId),
           name,
           parent_code_hash: null,
           parent_code_salt: null,
@@ -341,9 +530,14 @@ function createMockD1(options?: {
         return { success: true, results: [], meta: { last_row_id: id } };
       }
 
-      if (normalized.startsWith('INSERT INTO students ( id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES')) {
+      if (
+        normalized.startsWith(
+          'INSERT INTO students ( id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc, code_version, parent_enabled, failed_attempts, lock_until, created_at ) VALUES',
+        )
+      ) {
         const [
           id,
+          classId,
           name,
           hash,
           salt,
@@ -355,6 +549,7 @@ function createMockD1(options?: {
           lockUntil,
           createdAt,
         ] = params as [
+          number,
           number,
           string,
           string | null,
@@ -369,6 +564,7 @@ function createMockD1(options?: {
         ];
         tables.students.push({
           id,
+          class_id: Number(classId),
           name,
           parent_code_hash: hash,
           parent_code_salt: salt,
@@ -430,26 +626,55 @@ function createMockD1(options?: {
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM students') {
-        tables.students = [];
+      if (normalized === 'DELETE FROM students WHERE class_id = ?') {
+        const classId = Number(params[0]);
+        tables.students = tables.students.filter((s) => (s.class_id ?? 1) !== classId);
         return { success: true, results: [] };
       }
 
       // quizzes
-      if (
-        normalized.startsWith('SELECT id, title, quiz_date, max_score, created_at FROM quizzes') ||
-        normalized.startsWith('SELECT id, title, quiz_date, max_score FROM quizzes')
-      ) {
+      if (normalized === 'SELECT id, class_id FROM quizzes') {
         return {
           success: true,
-          results: [...tables.quizzes]
+          results: tables.quizzes.map((q) => ({ id: q.id, class_id: q.class_id ?? 1 })),
+        };
+      }
+
+      if (
+        normalized.startsWith('SELECT id, class_id, title, quiz_date, max_score, created_at FROM quizzes WHERE class_id = ?') ||
+        normalized.startsWith('SELECT id, title, quiz_date, max_score, created_at FROM quizzes WHERE class_id = ?') ||
+        normalized.startsWith('SELECT id, title, quiz_date, max_score FROM quizzes WHERE class_id = ?')
+      ) {
+        const classId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.quizzes
+            .filter((q) => (q.class_id ?? 1) === classId)
             .sort((a, b) => {
               const cmp = a.quiz_date.localeCompare(b.quiz_date);
               if (cmp !== 0) return cmp;
               const c2 = (a.created_at ?? 0) - (b.created_at ?? 0);
               return c2 !== 0 ? c2 : a.id - b.id;
             })
-            .map((q) => ({ ...q })),
+            .map((q) => ({ ...q, class_id: q.class_id ?? 1 })),
+        };
+      }
+
+      if (normalized === 'SELECT id, class_id, max_score FROM quizzes WHERE id = ?') {
+        const quiz = tables.quizzes.find((q) => q.id === Number(params[0]));
+        return {
+          success: true,
+          results: quiz
+            ? [{ id: quiz.id, class_id: quiz.class_id ?? 1, max_score: quiz.max_score }]
+            : [],
+        };
+      }
+
+      if (normalized === 'SELECT id, class_id FROM quizzes WHERE id = ?') {
+        const quiz = tables.quizzes.find((q) => q.id === Number(params[0]));
+        return {
+          success: true,
+          results: quiz ? [{ id: quiz.id, class_id: quiz.class_id ?? 1 }] : [],
         };
       }
 
@@ -468,16 +693,43 @@ function createMockD1(options?: {
         return { success: true, results: quiz ? [{ max_score: quiz.max_score }] : [] };
       }
 
-      if (normalized === 'INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)') {
-        const [title, quizDate, maxScore, createdAt] = params as [string, string, number, number];
+      if (normalized === 'INSERT INTO quizzes (class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)') {
+        const [classId, title, quizDate, maxScore, createdAt] = params as [
+          number,
+          string,
+          string,
+          number,
+          number,
+        ];
         const id = nextQuizId++;
-        tables.quizzes.push({ id, title, quiz_date: quizDate, max_score: maxScore, created_at: createdAt });
+        tables.quizzes.push({
+          id,
+          class_id: Number(classId),
+          title,
+          quiz_date: quizDate,
+          max_score: maxScore,
+          created_at: createdAt,
+        });
         return { success: true, results: [], meta: { last_row_id: id } };
       }
 
-      if (normalized === 'INSERT INTO quizzes (id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)') {
-        const [id, title, quizDate, maxScore, createdAt] = params as [number, string, string, number, number];
-        tables.quizzes.push({ id, title, quiz_date: quizDate, max_score: maxScore, created_at: createdAt });
+      if (normalized === 'INSERT INTO quizzes (id, class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?, ?)') {
+        const [id, classId, title, quizDate, maxScore, createdAt] = params as [
+          number,
+          number,
+          string,
+          string,
+          number,
+          number,
+        ];
+        tables.quizzes.push({
+          id,
+          class_id: Number(classId),
+          title,
+          quiz_date: quizDate,
+          max_score: maxScore,
+          created_at: createdAt,
+        });
         if (id >= nextQuizId) nextQuizId = id + 1;
         return { success: true, results: [], meta: { last_row_id: id } };
       }
@@ -498,20 +750,37 @@ function createMockD1(options?: {
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM quizzes') {
-        tables.quizzes = [];
+      if (normalized === 'DELETE FROM quizzes WHERE class_id = ?') {
+        const classId = Number(params[0]);
+        tables.quizzes = tables.quizzes.filter((q) => (q.class_id ?? 1) !== classId);
         return { success: true, results: [] };
       }
 
       // scores
       if (
-        normalized === 'SELECT id, student_id, quiz_id, score, cell_color, updated_at FROM scores' ||
-        normalized === 'SELECT id, student_id, quiz_id, score, updated_at FROM scores' ||
-        normalized === 'SELECT student_id, quiz_id, score FROM scores'
+        normalized ===
+          'SELECT sc.id, sc.student_id, sc.quiz_id, sc.score, sc.cell_color, sc.updated_at FROM scores sc INNER JOIN quizzes q ON q.id = sc.quiz_id INNER JOIN students st ON st.id = sc.student_id WHERE q.class_id = ? AND st.class_id = ?' ||
+        normalized ===
+          'SELECT sc.student_id, sc.quiz_id, sc.score, sc.cell_color FROM scores sc INNER JOIN quizzes q ON q.id = sc.quiz_id INNER JOIN students st ON st.id = sc.student_id WHERE q.class_id = ? AND st.class_id = ?' ||
+        normalized ===
+          'SELECT sc.student_id, sc.quiz_id, sc.score FROM scores sc INNER JOIN quizzes q ON q.id = sc.quiz_id INNER JOIN students st ON st.id = sc.student_id WHERE q.class_id = ? AND st.class_id = ?'
       ) {
+        const [quizClassId, studentClassId] = params as [number, number];
+        const validStudentIds = new Set(
+          tables.students
+            .filter((st) => (st.class_id ?? 1) === Number(studentClassId))
+            .map((st) => st.id),
+        );
+        const validQuizIds = new Set(
+          tables.quizzes
+            .filter((qz) => (qz.class_id ?? 1) === Number(quizClassId))
+            .map((qz) => qz.id),
+        );
         return {
           success: true,
-          results: tables.scores.map((s) => ({ cell_color: null, ...s })),
+          results: tables.scores
+            .filter((s) => validStudentIds.has(s.student_id) && validQuizIds.has(s.quiz_id))
+            .map((s) => ({ cell_color: null, ...s })),
         };
       }
 
@@ -664,8 +933,24 @@ function createMockD1(options?: {
         return { success: true, results: [] };
       }
 
-      if (normalized === 'DELETE FROM scores') {
-        tables.scores = [];
+      if (
+        normalized ===
+        'DELETE FROM scores WHERE student_id IN (SELECT id FROM students WHERE class_id = ?) OR quiz_id IN (SELECT id FROM quizzes WHERE class_id = ?)'
+      ) {
+        const [stuClassId, quizClassId] = params as [number, number];
+        const sIds = new Set(
+          tables.students
+            .filter((s) => (s.class_id ?? 1) === Number(stuClassId))
+            .map((s) => s.id),
+        );
+        const qIds = new Set(
+          tables.quizzes
+            .filter((q) => (q.class_id ?? 1) === Number(quizClassId))
+            .map((q) => q.id),
+        );
+        tables.scores = tables.scores.filter(
+          (sc) => !sIds.has(sc.student_id) && !qIds.has(sc.quiz_id),
+        );
         return { success: true, results: [] };
       }
 
@@ -694,7 +979,7 @@ function createMockD1(options?: {
     },
   };
 
-  return { db, schemaStatements, alterStatements, studentColumns, scoreColumns, tables };
+  return { db, schemaStatements, alterStatements, studentColumns, quizColumns, scoreColumns, tables };
 }
 
 test('HMAC-SHA256 permanent token verification validates signature and supports finite exp compatibility', async () => {
@@ -712,12 +997,14 @@ test('HMAC-SHA256 permanent token verification validates signature and supports 
   assert.equal(await verifySessionToken(token, { ACCESS_PASSWORD: 'wrong' }, now + 1000), false);
 });
 
-test('Shared D1 schema auto-migrates legacy students table without losing rows', async () => {
+test('Shared D1 schema auto-migrates legacy students & quizzes tables into 默认班级 without losing rows', async () => {
   const { db, schemaStatements, alterStatements, tables } = createMockD1({
     legacyStudentColumns: ['id', 'name'],
+    legacyQuizColumns: ['id', 'title', 'quiz_date', 'max_score', 'created_at'],
     initialStudents: [
       {
         id: 10,
+        class_id: null,
         name: '老数据学生',
         parent_code_hash: null,
         parent_code_salt: null,
@@ -743,10 +1030,13 @@ test('Shared D1 schema auto-migrates legacy students table without losing rows',
 
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store, private');
-  assert.equal(schemaStatements.length, 5);
-  assert.equal(alterStatements.length, 9);
+  assert.equal(schemaStatements.length, 6);
+  assert.equal(alterStatements.length, 11);
+  assert.equal(tables.classes.length, 1);
+  assert.equal(tables.classes[0].name, '默认班级');
   assert.equal(tables.students.length, 1);
   assert.equal(tables.students[0].name, '老数据学生');
+  assert.equal(tables.students[0].class_id, 1);
 });
 
 test('API auth rate limiting, Cache-Control, duplicate name checks, parent code management, and restore preservation', async () => {
@@ -2009,5 +2299,495 @@ test('Score cell colors persist, survive score/quiz updates and snapshot restore
   assert.equal(tables.scores.find((s) => s.student_id === 2)?.score, null);
 });
 
+test('Multi-class isolation: sorted classes, per-class uniqueness, cross-class rejection, and strict AI class isolation', async () => {
+  const { db, tables } = createMockD1();
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+    OPENROUTER_API_KEY: 'test-openrouter-key',
+  };
+  const token = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(token)}` };
 
+  // 1. Create classes out of order and confirm natural name sorting
+  const createCls10 = await onRequest({
+    request: new Request('https://example.pages.dev/api/classes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '  高一(10)班  ' }),
+    }),
+    env,
+  });
+  assert.equal(createCls10.status, 201);
+  const cls10Json = (await createCls10.json()) as {
+    ok: boolean;
+    classItem: { id: string; name: string };
+  };
+  assert.equal(cls10Json.classItem.name, '高一(10)班');
+
+  const createCls2 = await onRequest({
+    request: new Request('https://example.pages.dev/api/classes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '高一(2)班' }),
+    }),
+    env,
+  });
+  assert.equal(createCls2.status, 201);
+  const cls2Json = (await createCls2.json()) as {
+    ok: boolean;
+    classItem: { id: string; name: string };
+  };
+
+  // Duplicate class name is rejected with 409
+  const dupCls = await onRequest({
+    request: new Request('https://example.pages.dev/api/classes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '高一(2)班' }),
+    }),
+    env,
+  });
+  assert.equal(dupCls.status, 409);
+
+  const listCls = await onRequest({
+    request: new Request('https://example.pages.dev/api/classes', {
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(listCls.status, 200);
+  const listClsJson = (await listCls.json()) as {
+    classes: Array<{ id: string; name: string }>;
+  };
+  const clsNames = listClsJson.classes.map((c) => c.name);
+  assert.ok(clsNames.indexOf('高一(2)班') < clsNames.indexOf('高一(10)班'));
+
+  const classAId = cls2Json.classItem.id;
+  const classBId = cls10Json.classItem.id;
+
+  // 2. Add students with same name in Class A and Class B cleanly
+  const addARes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ classId: classAId, names: ['张三', '李四'] }),
+    }),
+    env,
+  });
+  assert.equal(addARes.status, 201);
+  const addAJson = (await addARes.json()) as {
+    created: Array<{ id: string; classId: string; name: string }>;
+  };
+
+  const addBRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ classId: classBId, names: ['张三', 'B班秘密学生'] }),
+    }),
+    env,
+  });
+  assert.equal(addBRes.status, 201);
+  const addBJson = (await addBRes.json()) as {
+    created: Array<{ id: string; classId: string; name: string }>;
+  };
+
+  const stuA1 = addAJson.created[0];
+  const stuB1 = addBJson.created[0];
+
+  // 3. Create quizzes per class & reject cross-class cell score mutation
+  const quizARes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: classAId,
+        title: 'A班周测',
+        date: '2026-10-10',
+        maxScore: 100,
+        scores: { [stuA1.id]: 91 },
+      }),
+    }),
+    env,
+  });
+  assert.equal(quizARes.status, 201);
+  const quizAJson = (await quizARes.json()) as { id: string };
+
+  const quizBRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: classBId,
+        title: 'B班秘密测验',
+        date: '2026-10-11',
+        maxScore: 100,
+        scores: { [stuB1.id]: 77 },
+      }),
+    }),
+    env,
+  });
+  assert.equal(quizBRes.status, 201);
+  const quizBJson = (await quizBRes.json()) as { id: string };
+
+  // Cross-class cell score update rejected with 400
+  const crossCellRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/quizzes/${quizAJson.id}/score`, {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ classId: classAId, studentId: stuB1.id, score: 88 }),
+    }),
+    env,
+  });
+  assert.equal(crossCellRes.status, 400);
+
+  // Gradebook GET & restore strictly scoped by classId
+  const gbARes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/gradebook?classId=${classAId}`, {
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(gbARes.status, 200);
+  const gbAJson = (await gbARes.json()) as {
+    classId: string;
+    students: Array<{ id: string; name: string }>;
+    quizzes: Array<{ id: string; title: string }>;
+  };
+  assert.equal(gbAJson.classId, classAId);
+  assert.deepEqual(gbAJson.students.map((s) => s.name), ['张三', '李四']);
+  assert.deepEqual(gbAJson.quizzes.map((q) => q.title), ['A班周测']);
+
+  // Restore Class A preserves Class B untouched
+  const restoreARes = await onRequest({
+    request: new Request('https://example.pages.dev/api/gradebook/restore', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: classAId,
+        students: [gbAJson.students[0]],
+        quizzes: gbAJson.quizzes,
+      }),
+    }),
+    env,
+  });
+  assert.equal(restoreARes.status, 200);
+  assert.equal(
+    tables.students.filter((s) => s.class_id === Number(classBId)).length,
+    2,
+  );
+  assert.equal(
+    tables.quizzes.filter((q) => q.class_id === Number(classBId)).length,
+    1,
+  );
+
+  // 4. AI propose-edits for Class A cannot see Class B data and strips hallucinated Class B IDs
+  const originalFetch = globalThis.fetch;
+  let capturedPromptText = '';
+  globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ role?: string; content?: unknown }>;
+    };
+    const lastUser = parsed.messages?.[parsed.messages.length - 1];
+    capturedPromptText = JSON.stringify(lastUser?.content ?? '');
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: '测试提案',
+                actions: [
+                  {
+                    type: 'upsert_score',
+                    studentId: stuA1.id,
+                    quizId: quizAJson.id,
+                    newScore: 98,
+                  },
+                  {
+                    type: 'upsert_score',
+                    studentId: stuB1.id,
+                    quizId: quizBJson.id,
+                    newScore: 60,
+                  },
+                  {
+                    type: 'delete_student',
+                    studentId: stuB1.id,
+                    studentName: '张三',
+                  },
+                  {
+                    type: 'delete_quiz',
+                    quizId: quizBJson.id,
+                    quizTitle: 'B班秘密测验',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const proposeARes = await onRequest({
+      request: new Request('https://example.pages.dev/api/ai/propose-edits', {
+        method: 'POST',
+        headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          classId: classAId,
+          prompt: '看看所有数据',
+          thinkingLevel: 'none',
+        }),
+      }),
+      env,
+    });
+    assert.equal(proposeARes.status, 200);
+    const proposeAJson = (await proposeARes.json()) as {
+      ok: boolean;
+      actions: Array<{ type: string; studentId?: string }>;
+    };
+    assert.equal(proposeAJson.ok, true);
+    assert.match(capturedPromptText, /高一\(2\)班/);
+    assert.match(capturedPromptText, /A班周测/);
+    assert.equal(capturedPromptText.includes('B班秘密学生'), false);
+    assert.equal(capturedPromptText.includes('B班秘密测验'), false);
+    assert.equal(proposeAJson.actions.length, 1);
+    assert.equal(proposeAJson.actions[0].studentId, stuA1.id);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 5. AI apply-edits for Class A rejects mutations targeting Class B IDs with 400
+  const applyCrossRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/ai/apply-edits', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: classAId,
+        actions: [
+          {
+            type: 'upsert_score',
+            studentId: stuB1.id,
+            quizId: quizBJson.id,
+            newScore: 50,
+          },
+        ],
+      }),
+    }),
+    env,
+  });
+  assert.equal(applyCrossRes.status, 400);
+  assert.equal(
+    tables.scores.find((sc) => sc.student_id === Number(stuB1.id) && sc.quiz_id === Number(quizBJson.id))?.score,
+    77,
+  );
+});
+
+test('Class management: copy duplicates roster/quizzes/scores/colors cleanly, rename validates uniqueness, and delete cascades safely', async () => {
+  const { db, tables } = createMockD1();
+  const env: Env = {
+    DB: db,
+    ACCESS_PASSWORD: 'teacher-password-2026',
+  };
+  const token = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(token)}` };
+
+  // 1. Seed default class with 2 students, 1 quiz, 1 score, 1 cell color, and parent credentials on student 1
+  const addRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/students', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names: ['林思雨', '陈浩然'] }),
+    }),
+    env,
+  });
+  assert.equal(addRes.status, 201);
+  const addJson = (await addRes.json()) as {
+    created: Array<{ id: string; classId: string; name: string }>;
+  };
+  const [stu1, stu2] = addJson.created;
+  const defaultClassId = stu1.classId;
+
+  // Generate parent code + QR on stu1 to verify cloned students do NOT inherit credentials
+  const genRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/students/${stu1.id}/parent-code`, {
+      method: 'POST',
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(genRes.status, 200);
+
+  const quizRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        classId: defaultClassId,
+        title: '单元小测',
+        date: '2026-10-18',
+        maxScore: 100,
+        scores: { [stu1.id]: 94 },
+      }),
+    }),
+    env,
+  });
+  assert.equal(quizRes.status, 201);
+  const quizJson = (await quizRes.json()) as { id: string };
+
+  const colorRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/quizzes/${quizJson.id}/cell-color`, {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ classId: defaultClassId, studentId: stu2.id, color: 'amber' }),
+    }),
+    env,
+  });
+  assert.equal(colorRes.status, 200);
+
+  // 2. Copy default class twice -> auto-generates "(副本)" then "(副本 2)"
+  const copy1Res = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${defaultClassId}/copy`, {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+    env,
+  });
+  assert.equal(copy1Res.status, 201);
+  const copy1Json = (await copy1Res.json()) as {
+    ok: boolean;
+    classItem: { id: string; name: string };
+  };
+  assert.equal(copy1Json.ok, true);
+  assert.equal(copy1Json.classItem.name, '默认班级 (副本)');
+
+  const copy2Res = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${defaultClassId}/copy`, {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+    env,
+  });
+  assert.equal(copy2Res.status, 201);
+  const copy2Json = (await copy2Res.json()) as {
+    ok: boolean;
+    classItem: { id: string; name: string };
+  };
+  assert.equal(copy2Json.classItem.name, '默认班级 (副本 2)');
+
+  // Inspect copied gradebook data & verify parent credentials were stripped
+  const copy1GbRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/gradebook?classId=${copy1Json.classItem.id}`, {
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(copy1GbRes.status, 200);
+  const copy1Gb = (await copy1GbRes.json()) as {
+    students: Array<{ id: string; name: string; hasParentCode: boolean; hasQrToken: boolean; codeVersion: number }>;
+    quizzes: Array<{ id: string; title: string; scores: Record<string, number>; cellColors?: Record<string, string> }>;
+  };
+  assert.deepEqual(copy1Gb.students.map((s) => s.name), ['林思雨', '陈浩然']);
+  assert.equal(copy1Gb.students[0].hasParentCode, false);
+  assert.equal(copy1Gb.students[0].hasQrToken, false);
+  assert.equal(copy1Gb.students[0].codeVersion, 1);
+  assert.equal(copy1Gb.quizzes.length, 1);
+  assert.equal(copy1Gb.quizzes[0].title, '单元小测');
+  assert.equal(copy1Gb.quizzes[0].scores[copy1Gb.students[0].id], 94);
+  assert.equal(copy1Gb.quizzes[0].cellColors?.[copy1Gb.students[1].id], 'amber');
+
+  const clonedStuDb = tables.students.find((s) => s.id === Number(copy1Gb.students[0].id))!;
+  assert.equal(clonedStuDb.parent_code_hash, null);
+  assert.equal(clonedStuDb.parent_code_salt, null);
+  assert.equal(clonedStuDb.qr_token_hash, null);
+  assert.equal(clonedStuDb.qr_token_enc, null);
+
+  // 3. Rename class -> duplicate rejected with 409, valid rename succeeds
+  const dupRenameRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${copy1Json.classItem.id}`, {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '默认班级' }),
+    }),
+    env,
+  });
+  assert.equal(dupRenameRes.status, 409);
+
+  const renameRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${copy1Json.classItem.id}`, {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '  高一(3)班  ' }),
+    }),
+    env,
+  });
+  assert.equal(renameRes.status, 200);
+  const renameJson = (await renameRes.json()) as {
+    ok: boolean;
+    classItem: { id: string; name: string };
+  };
+  assert.equal(renameJson.classItem.name, '高一(3)班');
+
+  // 4. Delete copied classes -> cascade deletes their students/quizzes/scores while leaving default class intact
+  const del1Res = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${copy1Json.classItem.id}`, {
+      method: 'DELETE',
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(del1Res.status, 200);
+  assert.equal(
+    tables.students.filter((s) => s.class_id === Number(copy1Json.classItem.id)).length,
+    0,
+  );
+  assert.equal(
+    tables.quizzes.filter((q) => q.class_id === Number(copy1Json.classItem.id)).length,
+    0,
+  );
+
+  const del2Res = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${copy2Json.classItem.id}`, {
+      method: 'DELETE',
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(del2Res.status, 200);
+  const del2Json = (await del2Res.json()) as {
+    ok: boolean;
+    nextClassId: string | null;
+    classes: Array<{ id: string; name: string }>;
+  };
+  assert.equal(del2Json.nextClassId, defaultClassId);
+  assert.equal(del2Json.classes.length, 1);
+
+  // Default class data remains completely intact
+  assert.equal(
+    tables.students.filter((s) => s.class_id === Number(defaultClassId)).length,
+    2,
+  );
+  assert.equal(
+    tables.quizzes.filter((q) => q.class_id === Number(defaultClassId)).length,
+    1,
+  );
+  assert.equal(tables.scores.length, 2);
+
+  // 5. Deleting the last remaining class is rejected with 400
+  const delLastRes = await onRequest({
+    request: new Request(`https://example.pages.dev/api/classes/${defaultClassId}`, {
+      method: 'DELETE',
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(delLastRes.status, 400);
+  const delLastJson = (await delLastRes.json()) as { error: string };
+  assert.equal(delLastJson.error, '至少保留一个班级');
+});
 

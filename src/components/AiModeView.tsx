@@ -40,6 +40,7 @@ import {
   deleteTurnFromMessages,
   extractAiContextHistory,
   formatAiMessageTime,
+  getAiChatStorageKey,
   groupMessagesIntoTurns,
   loadAiChatHistory,
   saveAiChatHistory,
@@ -57,6 +58,8 @@ import { AiDiffApprovalView } from './AiDiffApprovalView';
 import { ApiError, proposeAiEditsStreamApi } from '../services/apiClient';
 
 interface AiModeViewProps {
+  classId: string;
+  className: string;
   students: Student[];
   quizzes: Quiz[];
   storageMode: 'cloudflare' | 'local';
@@ -204,6 +207,8 @@ function loadThinkingLevel(): AiThinkingLevel {
 }
 
 export function AiModeView({
+  classId,
+  className,
   students,
   quizzes,
   storageMode,
@@ -211,7 +216,10 @@ export function AiModeView({
   onAuthExpired,
   onExit,
 }: AiModeViewProps) {
-  const [messages, setMessages] = useState<AiChatMessage[]>(() => loadAiChatHistory());
+  const chatStorageKey = getAiChatStorageKey(classId);
+  const [messages, setMessages] = useState<AiChatMessage[]>(() =>
+    loadAiChatHistory(chatStorageKey),
+  );
   const [prompt, setPrompt] = useState('');
   const [images, setImages] = useState<AiImageAttachment[]>([]);
   const [thinkingLevel, setThinkingLevel] = useState<AiThinkingLevel>(() => loadThinkingLevel());
@@ -267,8 +275,8 @@ export function AiModeView({
     : null;
 
   useEffect(() => {
-    saveAiChatHistory(messages);
-  }, [messages]);
+    saveAiChatHistory(messages, chatStorageKey);
+  }, [messages, chatStorageKey]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -500,6 +508,7 @@ export function AiModeView({
 
           return proposeAiEditsStreamApi(
             {
+              classId,
               prompt: trimmed,
               images: attached.map((img) => ({
                 mimeType: img.mimeType,
@@ -711,9 +720,14 @@ export function AiModeView({
           </button>
           <div className="flex items-center gap-1.5 min-w-0">
             <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-text)' }} />
-            <h1 className="text-sm font-semibold text-[var(--text-primary)] truncate">
+            <h1 className="text-sm font-semibold text-[var(--text-primary)] whitespace-nowrap">
               AI 模式
             </h1>
+            {className && (
+              <span className="text-xs text-[var(--text-muted)] truncate">
+                · {className}
+              </span>
+            )}
           </div>
         </div>
 

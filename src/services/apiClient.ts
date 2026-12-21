@@ -4,6 +4,7 @@ import type {
   AiConversationHistoryItem,
   AiProposalResponse,
   AiThinkingLevel,
+  GradeClass,
   Quiz,
   Student,
 } from '../types/gradebook';
@@ -26,6 +27,13 @@ export class ApiError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+function withClassIdQuery(path: string, classId?: string | null): string {
+  const trimmed = typeof classId === 'string' ? classId.trim() : '';
+  if (!trimmed) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}classId=${encodeURIComponent(trimmed)}`;
 }
 
 async function parseJsonSafe<T>(response: Response): Promise<T | null> {
@@ -113,36 +121,124 @@ export async function logoutSession(): Promise<void> {
   });
 }
 
-export async function fetchGradebook(): Promise<{
-  students: Student[];
-  quizzes: Quiz[];
+export async function fetchClassesApi(): Promise<{
+  ok: boolean;
+  classes: GradeClass[];
 }> {
-  return apiRequest<{ students: Student[]; quizzes: Quiz[] }>('/api/gradebook', {
+  return apiRequest<{ ok: boolean; classes: GradeClass[] }>('/api/classes', {
     method: 'GET',
   });
 }
 
-export async function createStudentsApi(names: string[]): Promise<void> {
-  await apiRequest('/api/students', {
+export async function createClassApi(name: string): Promise<{
+  ok: boolean;
+  classItem: GradeClass;
+}> {
+  return apiRequest<{ ok: boolean; classItem: GradeClass }>('/api/classes', {
     method: 'POST',
-    body: JSON.stringify({ names }),
-  });
-}
-
-export async function renameStudentApi(studentId: string, name: string): Promise<void> {
-  await apiRequest(`/api/students/${encodeURIComponent(studentId)}`, {
-    method: 'PATCH',
     body: JSON.stringify({ name }),
   });
 }
 
-export async function deleteStudentApi(studentId: string): Promise<void> {
-  await apiRequest(`/api/students/${encodeURIComponent(studentId)}`, {
+export async function copyClassApi(
+  classId: string,
+  name?: string,
+): Promise<{
+  ok: boolean;
+  classItem: GradeClass;
+}> {
+  return apiRequest<{ ok: boolean; classItem: GradeClass }>(
+    `/api/classes/${encodeURIComponent(classId)}/copy`,
+    {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    },
+  );
+}
+
+export async function renameClassApi(
+  classId: string,
+  name: string,
+): Promise<{
+  ok: boolean;
+  classItem: GradeClass;
+}> {
+  return apiRequest<{ ok: boolean; classItem: GradeClass }>(
+    `/api/classes/${encodeURIComponent(classId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+
+export async function deleteClassApi(classId: string): Promise<{
+  ok: boolean;
+  deletedClassId: string;
+  nextClassId: string | null;
+  classes: GradeClass[];
+}> {
+  return apiRequest<{
+    ok: boolean;
+    deletedClassId: string;
+    nextClassId: string | null;
+    classes: GradeClass[];
+  }>(`/api/classes/${encodeURIComponent(classId)}`, {
     method: 'DELETE',
   });
 }
 
+export async function fetchGradebook(classId?: string | null): Promise<{
+  classId: string;
+  classes: GradeClass[];
+  students: Student[];
+  quizzes: Quiz[];
+}> {
+  return apiRequest<{
+    classId: string;
+    classes: GradeClass[];
+    students: Student[];
+    quizzes: Quiz[];
+  }>(withClassIdQuery('/api/gradebook', classId), {
+    method: 'GET',
+  });
+}
+
+export async function createStudentsApi(
+  names: string[],
+  classId?: string | null,
+): Promise<void> {
+  await apiRequest('/api/students', {
+    method: 'POST',
+    body: JSON.stringify({ classId, names }),
+  });
+}
+
+export async function renameStudentApi(
+  studentId: string,
+  name: string,
+  classId?: string | null,
+): Promise<void> {
+  await apiRequest(`/api/students/${encodeURIComponent(studentId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ classId, name }),
+  });
+}
+
+export async function deleteStudentApi(
+  studentId: string,
+  classId?: string | null,
+): Promise<void> {
+  await apiRequest(
+    withClassIdQuery(`/api/students/${encodeURIComponent(studentId)}`, classId),
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export async function createQuizApi(input: {
+  classId?: string | null;
   title: string;
   date: string;
   maxScore: number;
@@ -157,6 +253,7 @@ export async function createQuizApi(input: {
 export async function updateQuizApi(
   quizId: string,
   input: {
+    classId?: string | null;
     title: string;
     date: string;
     maxScore: number;
@@ -173,10 +270,11 @@ export async function updateQuizCellScoreApi(
   quizId: string,
   studentId: string,
   score: number | null,
+  classId?: string | null,
 ): Promise<void> {
   await apiRequest(`/api/quizzes/${encodeURIComponent(quizId)}/score`, {
     method: 'PATCH',
-    body: JSON.stringify({ studentId, score }),
+    body: JSON.stringify({ classId, studentId, score }),
   });
 }
 
@@ -184,20 +282,28 @@ export async function updateQuizCellColorApi(
   quizId: string,
   studentId: string,
   color: string | null,
+  classId?: string | null,
 ): Promise<void> {
   await apiRequest(`/api/quizzes/${encodeURIComponent(quizId)}/cell-color`, {
     method: 'PATCH',
-    body: JSON.stringify({ studentId, color }),
+    body: JSON.stringify({ classId, studentId, color }),
   });
 }
 
-export async function deleteQuizApi(quizId: string): Promise<void> {
-  await apiRequest(`/api/quizzes/${encodeURIComponent(quizId)}`, {
-    method: 'DELETE',
-  });
+export async function deleteQuizApi(
+  quizId: string,
+  classId?: string | null,
+): Promise<void> {
+  await apiRequest(
+    withClassIdQuery(`/api/quizzes/${encodeURIComponent(quizId)}`, classId),
+    {
+      method: 'DELETE',
+    },
+  );
 }
 
 export async function restoreGradebookApi(snapshot: {
+  classId?: string | null;
   students: Student[];
   quizzes: Quiz[];
 }): Promise<void> {
@@ -223,7 +329,7 @@ export async function generateParentCodeApi(studentId: string): Promise<{
   });
 }
 
-export async function batchGenerateParentCodesApi(): Promise<{
+export async function batchGenerateParentCodesApi(classId?: string | null): Promise<{
   items: Array<{
     studentId: string;
     name: string;
@@ -234,6 +340,7 @@ export async function batchGenerateParentCodesApi(): Promise<{
 }> {
   return apiRequest('/api/students/parent-codes/batch', {
     method: 'POST',
+    body: JSON.stringify(classId ? { classId } : {}),
   });
 }
 
@@ -264,13 +371,13 @@ export async function fetchStudentQrCodeApi(studentId: string): Promise<{
   });
 }
 
-export async function fetchBatchQrCodesApi(): Promise<{
+export async function fetchBatchQrCodesApi(classId?: string | null): Promise<{
   ok: boolean;
   parentAppUrl: string;
   items: Array<{ studentId: string; name: string; qrUrl: string }>;
   decryptFailedStudents: Array<{ studentId: string; name: string }>;
 }> {
-  return apiRequest('/api/students/qr-codes/batch', {
+  return apiRequest(withClassIdQuery('/api/students/qr-codes/batch', classId), {
     method: 'GET',
   });
 }
@@ -286,6 +393,7 @@ export interface AiStreamCallbacks {
 
 export async function proposeAiEditsStreamApi(
   input: {
+    classId?: string | null;
     prompt: string;
     images: Array<{ mimeType: string; base64Data: string }>;
     thinkingLevel: AiThinkingLevel;
@@ -399,9 +507,12 @@ export async function proposeAiEditsStreamApi(
   return finalResult;
 }
 
-export async function applyAiEditsApi(actions: AiAction[]): Promise<AiApplyResponse> {
+export async function applyAiEditsApi(
+  actions: AiAction[],
+  classId?: string | null,
+): Promise<AiApplyResponse> {
   return apiRequest<AiApplyResponse>('/api/ai/apply-edits', {
     method: 'POST',
-    body: JSON.stringify({ actions }),
+    body: JSON.stringify({ classId, actions }),
   });
 }

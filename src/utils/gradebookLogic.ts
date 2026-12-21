@@ -3,6 +3,7 @@ import type {
   ChartPoint,
   ClassChartPoint,
   ClassMetrics,
+  GradeClass,
   Quiz,
   ScoreMode,
   Student,
@@ -10,10 +11,45 @@ import type {
 } from '../types/gradebook';
 
 export const CLASS_SCOPE_ID = '__class__';
+export const DEFAULT_CLASS_NAME = '默认班级';
+export const CLASS_NAME_MAX_LENGTH = 40;
 export const STUDENT_NAME_MAX_LENGTH = 40;
 export const QUIZ_TITLE_MAX_LENGTH = 60;
 export const QUIZ_MAX_SCORE_LIMIT = 1000;
 export const QUIZ_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export function sortClassesByName(classes: GradeClass[]): GradeClass[] {
+  return [...classes].sort((a, b) => {
+    const cmp = a.name.trim().localeCompare(b.name.trim(), 'zh-Hans-CN', {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    if (cmp !== 0) return cmp;
+    return a.id.localeCompare(b.id, undefined, { numeric: true });
+  });
+}
+
+export function buildUniqueCopyClassName(
+  sourceName: string,
+  existingNames: string[],
+): string {
+  const existingSet = new Set(existingNames.map((n) => n.trim()));
+  const base = sourceName.trim() || DEFAULT_CLASS_NAME;
+
+  const formatWithSuffix = (suffix: string): string => {
+    const maxBaseLen = Math.max(1, CLASS_NAME_MAX_LENGTH - suffix.length);
+    return `${base.slice(0, maxBaseLen).trimEnd()}${suffix}`.slice(0, CLASS_NAME_MAX_LENGTH);
+  };
+
+  const first = formatWithSuffix(' (副本)');
+  if (!existingSet.has(first)) return first;
+
+  for (let i = 2; i <= 500; i++) {
+    const candidate = formatWithSuffix(` (副本 ${i})`);
+    if (!existingSet.has(candidate)) return candidate;
+  }
+  return formatWithSuffix(` (${Date.now()})`);
+}
 
 export function roundToOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;

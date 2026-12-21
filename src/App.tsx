@@ -5,15 +5,19 @@ import type {
   AiApplyResponse,
   BatchQrCodesResult,
   GeneratedParentCodeItem,
+  GradeClass,
   Quiz,
   Student,
   StudentQrCodeResult,
 } from './types/gradebook';
 import {
+  buildUniqueCopyClassName,
+  CLASS_NAME_MAX_LENGTH,
   CLASS_SCOPE_ID,
   QUIZ_MAX_SCORE_LIMIT,
   QUIZ_TITLE_MAX_LENGTH,
   roundToOneDecimal,
+  sortClassesByName,
   sortQuizzesChronologically,
   STUDENT_NAME_MAX_LENGTH,
 } from './utils/gradebookLogic';
@@ -41,8 +45,11 @@ import {
   applyAiEditsApi,
   batchGenerateParentCodesApi,
   checkBackendHealth,
+  copyClassApi,
+  createClassApi,
   createQuizApi,
   createStudentsApi,
+  deleteClassApi,
   deleteQuizApi,
   deleteStudentApi,
   fetchBatchQrCodesApi,
@@ -52,6 +59,7 @@ import {
   generateParentCodeApi,
   loginWithPassword,
   logoutSession,
+  renameClassApi,
   renameStudentApi,
   restoreGradebookApi,
   toggleParentAccessApi,
@@ -60,11 +68,15 @@ import {
   updateQuizCellScoreApi,
 } from './services/apiClient';
 import {
+  loadActiveClassId,
   loadPreviewGradebook,
+  saveActiveClassId,
   savePreviewGradebook,
 } from './services/localPreviewStorage';
+import { getAiChatStorageKey, saveAiChatHistory } from './utils/aiChatStorage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PasswordLoginView } from './components/PasswordLoginView';
+import { ClassSelector } from './components/ClassSelector';
 import { GradebookTable } from './components/GradebookTable';
 import { AnalyticsView } from './components/AnalyticsView';
 import { StudentManagerModal } from './components/StudentManagerModal';
@@ -91,6 +103,8 @@ function GradebookApp() {
   const [passwordConfigured, setPasswordConfigured] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
 
+  const [classes, setClasses] = useState<GradeClass[]>([]);
+  const [activeClassId, setActiveClassId] = useState<string>('');
   const [students, setStudents] = useState<Student[]>([]);
   const [quizzes, setQuizzes] = useState<Quiz[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
@@ -104,6 +118,7 @@ function GradebookApp() {
   const [savedToastVisible, setSavedToastVisible] = useState(false);
   const [toastMode, setToastMode] = useState<'saved' | 'undone'>('saved');
   const [undoSnapshot, setUndoSnapshot] = useState<{
+    classId: string;
     students: Student[];
     quizzes: Quiz[];
   } | null>(null);
@@ -173,10 +188,12 @@ function GradebookApp() {
   }
 
   function cloneSnapshot(
+    targetClassId: string,
     currentStudents: Student[],
     currentQuizzes: Quiz[],
-  ): { students: Student[]; quizzes: Quiz[] } {
+  ): { classId: string; students: Student[]; quizzes: Quiz[] } {
     return {
+      classId: targetClassId,
       students: currentStudents.map((s) => ({ ...s })),
       quizzes: currentQuizzes.map((q) => ({
         ...q,
@@ -186,11 +203,16 @@ function GradebookApp() {
     };
   }
 
-  const refreshCloudGradebook = useCallback(async () => {
+  const refreshCloudGradebook = useCallback(async (targetClassId?: string | null) => {
     setDataLoading(true);
     setApiErrorBanner(null);
     try {
-      const data = await fetchGradebook();
+      const preferred =
+        targetClassId !== undefined ? targetClassId : loadActiveClassId();
+      const data = await fetchGradebook(preferred);
+      setClasses(sortClassesByName(data.classes));
+      setActiveClassId(data.classId);
+      saveActiveClassId(data.classId);
       setStudents(data.students);
       setQuizzes(data.quizzes);
     } catch (err) {
@@ -212,6 +234,9 @@ function GradebookApp() {
 
       if (!health.backendAvailable) {
         const localData = loadPreviewGradebook();
+        setClasses(localData.classes);
+        setActiveClassId(localData.activeClassId);
+        saveActiveClassId(localData.activeClassId);
         setStudents(localData.students);
         setQuizzes(localData.quizzes);
         setStorageMode('local');
@@ -240,36 +265,316 @@ function GradebookApp() {
     };
   }, [refreshCloudGradebook]);
 
-  const sortedQuizzes = useMemo(() => sortQuizzesChronologically(quizzes), [quizzes]);
+  const activeStudents = useMemo(
+    () =>
+      storageMode === 'local'
+        ? students.filter((s) => s.classId === activeClassId)
+        : students,
+    [storageMode, students, activeClassId],
+  );
+
+  const activeQuizzes = useMemo(
+    () =>
+      storageMode === 'local'
+        ? quizzes.filter((q) => q.classId === activeClassId)
+        : quizzes,
+    [storageMode, quizzes, activeClassId],
+  );
+
+  const sortedQuizzes = useMemo(
+    () => sortQuizzesChronologically(activeQuizzes),
+    [activeQuizzes],
+  );
+
+  const activeClass = useMemo(
+    () => classes.find((c) => c.id === activeClassId) ?? classes[0] ?? null,
+    [classes, activeClassId],
+  );
 
   useEffect(() => {
     if (selectedStudentId === CLASS_SCOPE_ID) return;
     if (
-      students.length > 0 &&
-      (!selectedStudentId || !students.some((s) => s.id === selectedStudentId))
+      activeStudents.length > 0 &&
+      (!selectedStudentId || !activeStudents.some((s) => s.id === selectedStudentId))
     ) {
-      setSelectedStudentId(students[0].id);
+      setSelectedStudentId(activeStudents[0].id);
     }
-    if (students.length === 0) {
+    if (activeStudents.length === 0) {
       setSelectedStudentId(null);
     }
-  }, [students, selectedStudentId]);
+  }, [activeStudents, selectedStudentId]);
 
-  const commitLocalState = (nextStudents: Student[], nextQuizzes: Quiz[]) => {
-    const prevSnapshot = cloneSnapshot(students, quizzes);
+  const resetTransientOverlaysOnClassSwitch = () => {
+    setUndoSnapshot(null);
+    setSavedToastVisible(false);
+    setApiErrorBanner(null);
+    setStudentModalOpen(false);
+    setQuizModalOpen(false);
+    setEditingQuiz(null);
+    setQrModalOpen(false);
+    setQrModalResult(null);
+    setQrModalError(null);
+    setBatchQrOpen(false);
+    setBatchQrResult(null);
+    setBatchQrError(null);
+    setExternalOneTimeItem(null);
+    setSelectedStudentId(null);
+  };
+
+  function handleSelectClass(nextClassId: string) {
+    if (!nextClassId || nextClassId === activeClassId) return;
+    resetTransientOverlaysOnClassSwitch();
+    saveActiveClassId(nextClassId);
+    setActiveClassId(nextClassId);
+    if (storageMode === 'local') {
+      savePreviewGradebook(classes, students, quizzes, nextClassId);
+      return;
+    }
+    void refreshCloudGradebook(nextClassId);
+  }
+
+  async function handleCreateClass(rawName: string) {
+    const trimmed = rawName.trim().slice(0, CLASS_NAME_MAX_LENGTH);
+    if (!trimmed) {
+      throw new Error('请输入班级名称');
+    }
+    if (classes.some((c) => c.name.trim() === trimmed)) {
+      throw new Error('已存在同名班级');
+    }
+
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await createClassApi(trimmed);
+        resetTransientOverlaysOnClassSwitch();
+        saveActiveClassId(res.classItem.id);
+        setClasses((prev) => sortClassesByName([...prev, res.classItem]));
+        setActiveClassId(res.classItem.id);
+        await refreshCloudGradebook(res.classItem.id);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const created: GradeClass = {
+      id: `local_cls_${now}`,
+      name: trimmed,
+      createdAtMs: now,
+    };
+    const nextClasses = sortClassesByName([...classes, created]);
+    resetTransientOverlaysOnClassSwitch();
+    setClasses(nextClasses);
+    setActiveClassId(created.id);
+    saveActiveClassId(created.id);
+    savePreviewGradebook(nextClasses, students, quizzes, created.id);
+  }
+
+  async function handleCopyClass(classId: string) {
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await copyClassApi(classId);
+        resetTransientOverlaysOnClassSwitch();
+        saveActiveClassId(res.classItem.id);
+        setClasses((prev) => sortClassesByName([...prev, res.classItem]));
+        setActiveClassId(res.classItem.id);
+        await refreshCloudGradebook(res.classItem.id);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const sourceClass = classes.find((c) => c.id === classId);
+    if (!sourceClass) {
+      throw new Error('班级不存在');
+    }
+
+    const targetName = buildUniqueCopyClassName(
+      sourceClass.name,
+      classes.map((c) => c.name),
+    );
+    const now = Date.now();
+    const newClassId = `local_cls_${now}_${Math.random().toString(36).slice(2, 6)}`;
+    const newClass: GradeClass = {
+      id: newClassId,
+      name: targetName,
+      createdAtMs: now,
+    };
+
+    const studentIdMap = new Map<string, string>();
+    const clonedStudents: Student[] = students
+      .filter((s) => s.classId === classId)
+      .map((s, idx) => {
+        const newStudentId = `local_stu_${now}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+        studentIdMap.set(s.id, newStudentId);
+        return {
+          ...s,
+          id: newStudentId,
+          classId: newClassId,
+          hasParentCode: false,
+          hasQrToken: false,
+          parentEnabled: true,
+          codeVersion: 1,
+          isParentLocked: false,
+          createdAtMs: s.createdAtMs ?? now + idx,
+          updatedAtMs: now,
+        };
+      });
+
+    const clonedQuizzes: Quiz[] = quizzes
+      .filter((q) => q.classId === classId)
+      .map((q, idx) => {
+        const mappedScores: Record<string, number> = {};
+        for (const [oldStudentId, scoreVal] of Object.entries(q.scores)) {
+          const newStudentId = studentIdMap.get(oldStudentId);
+          if (newStudentId) {
+            mappedScores[newStudentId] = scoreVal;
+          }
+        }
+        const mappedColors: Record<string, string> = {};
+        if (q.cellColors) {
+          for (const [oldStudentId, color] of Object.entries(q.cellColors)) {
+            const newStudentId = studentIdMap.get(oldStudentId);
+            if (newStudentId) {
+              mappedColors[newStudentId] = color;
+            }
+          }
+        }
+        return {
+          ...q,
+          id: `local_quiz_${now}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+          classId: newClassId,
+          scores: mappedScores,
+          cellColors: Object.keys(mappedColors).length > 0 ? mappedColors : undefined,
+          createdAtMs: q.createdAtMs ?? now + idx,
+          updatedAtMs: now,
+        };
+      });
+
+    const nextClasses = sortClassesByName([...classes, newClass]);
+    const nextStudents = [...students, ...clonedStudents];
+    const nextQuizzes = [...quizzes, ...clonedQuizzes];
+
+    resetTransientOverlaysOnClassSwitch();
+    setClasses(nextClasses);
     setStudents(nextStudents);
     setQuizzes(nextQuizzes);
-    savePreviewGradebook(nextStudents, nextQuizzes);
+    setActiveClassId(newClassId);
+    saveActiveClassId(newClassId);
+    savePreviewGradebook(nextClasses, nextStudents, nextQuizzes, newClassId);
+  }
+
+  async function handleRenameClass(classId: string, rawName: string) {
+    const trimmed = rawName.trim().slice(0, CLASS_NAME_MAX_LENGTH);
+    if (!trimmed) {
+      throw new Error('请输入班级名称');
+    }
+    if (classes.some((c) => c.id !== classId && c.name.trim() === trimmed)) {
+      throw new Error('已存在同名班级');
+    }
+
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await renameClassApi(classId, trimmed);
+        setClasses((prev) =>
+          sortClassesByName(prev.map((c) => (c.id === classId ? res.classItem : c))),
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    const nextClasses = sortClassesByName(
+      classes.map((c) => (c.id === classId ? { ...c, name: trimmed } : c)),
+    );
+    setClasses(nextClasses);
+    savePreviewGradebook(nextClasses, students, quizzes, activeClassId);
+  }
+
+  async function handleDeleteClass(classId: string) {
+    if (classes.length <= 1) {
+      throw new Error('至少保留一个班级');
+    }
+
+    if (storageMode === 'cloudflare') {
+      try {
+        const res = await deleteClassApi(classId);
+        saveAiChatHistory([], getAiChatStorageKey(classId));
+        const sortedRemaining = sortClassesByName(res.classes);
+        setClasses(sortedRemaining);
+        if (classId === activeClassId) {
+          const nextClassId = res.nextClassId ?? sortedRemaining[0]?.id ?? '';
+          resetTransientOverlaysOnClassSwitch();
+          setActiveClassId(nextClassId);
+          saveActiveClassId(nextClassId);
+          if (nextClassId) {
+            await refreshCloudGradebook(nextClassId);
+          }
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    saveAiChatHistory([], getAiChatStorageKey(classId));
+    for (const s of students) {
+      if (s.classId === classId) {
+        localQrTokensRef.current.delete(s.id);
+      }
+    }
+
+    const nextClasses = sortClassesByName(classes.filter((c) => c.id !== classId));
+    const nextStudents = students.filter((s) => s.classId !== classId);
+    const nextQuizzes = quizzes.filter((q) => q.classId !== classId);
+    const nextActiveClassId =
+      classId === activeClassId ? (nextClasses[0]?.id ?? '') : activeClassId;
+
+    if (classId === activeClassId) {
+      resetTransientOverlaysOnClassSwitch();
+    }
+    setClasses(nextClasses);
+    setStudents(nextStudents);
+    setQuizzes(nextQuizzes);
+    setActiveClassId(nextActiveClassId);
+    saveActiveClassId(nextActiveClassId);
+    savePreviewGradebook(nextClasses, nextStudents, nextQuizzes, nextActiveClassId);
+  }
+
+  const commitLocalState = (nextStudents: Student[], nextQuizzes: Quiz[]) => {
+    const prevSnapshot = cloneSnapshot(activeClassId, students, quizzes);
+    setStudents(nextStudents);
+    setQuizzes(nextQuizzes);
+    savePreviewGradebook(classes, nextStudents, nextQuizzes, activeClassId);
     setUndoSnapshot(prevSnapshot);
     showToast('saved');
   };
 
-  async function runCloudMutation(task: () => Promise<void>) {
+  async function runCloudMutation(task: (targetClassId: string) => Promise<void>) {
+    const targetClassId = activeClassId;
     setApiErrorBanner(null);
-    const prevSnapshot = cloneSnapshot(students, quizzes);
+    const prevSnapshot = cloneSnapshot(targetClassId, students, quizzes);
     try {
-      await task();
-      await refreshCloudGradebook();
+      await task(targetClassId);
+      await refreshCloudGradebook(targetClassId);
       setUndoSnapshot(prevSnapshot);
       showToast('saved');
     } catch (err) {
@@ -285,12 +590,16 @@ function GradebookApp() {
   async function handleUndo() {
     if (!undoSnapshot || undoing) return;
     const target = undoSnapshot;
+    if (target.classId !== activeClassId) {
+      setUndoSnapshot(null);
+      return;
+    }
     setUndoing(true);
     setApiErrorBanner(null);
     try {
       if (storageMode === 'cloudflare') {
         await restoreGradebookApi(target);
-        await refreshCloudGradebook();
+        await refreshCloudGradebook(target.classId);
       } else {
         const currentCredsById = new Map(students.map((s) => [s.id, s]));
         const restoredStudents = target.students.map((s) => {
@@ -307,7 +616,7 @@ function GradebookApp() {
         });
         setStudents(restoredStudents);
         setQuizzes(target.quizzes);
-        savePreviewGradebook(restoredStudents, target.quizzes);
+        savePreviewGradebook(classes, restoredStudents, target.quizzes, activeClassId);
       }
       setUndoSnapshot(null);
       showToast('undone');
@@ -331,16 +640,18 @@ function GradebookApp() {
   async function handleLogout() {
     await logoutSession();
     setAuthenticated(false);
+    setClasses([]);
+    setActiveClassId('');
     setStudents([]);
     setQuizzes([]);
   }
 
   async function handleAddStudents(names: string[]) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => createStudentsApi(names));
+      await runCloudMutation((cid) => createStudentsApi(names, cid));
       return;
     }
-    const existingSet = new Set(students.map((s) => s.name.trim()));
+    const existingSet = new Set(activeStudents.map((s) => s.name.trim()));
     const seen = new Set<string>();
     const uniqueNewNames: string[] = [];
     for (const raw of names) {
@@ -355,6 +666,7 @@ function GradebookApp() {
     const now = Date.now();
     const added: Student[] = uniqueNewNames.map((name, idx) => ({
       id: `local_stu_${now}_${idx}`,
+      classId: activeClassId,
       ownerId: 'local',
       name,
       isSample: false,
@@ -372,25 +684,32 @@ function GradebookApp() {
     const trimmed = newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
     if (!trimmed) return;
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => renameStudentApi(studentId, trimmed));
+      await runCloudMutation((cid) => renameStudentApi(studentId, trimmed, cid));
       return;
     }
-    if (students.some((s) => s.id !== studentId && s.name.trim() === trimmed)) {
+    if (
+      activeStudents.some((s) => s.id !== studentId && s.name.trim() === trimmed)
+    ) {
       throw new Error('已存在同名学生');
     }
     const nextStudents = students.map((s) =>
-      s.id === studentId ? { ...s, name: trimmed, updatedAtMs: Date.now() } : s,
+      s.id === studentId && s.classId === activeClassId
+        ? { ...s, name: trimmed, updatedAtMs: Date.now() }
+        : s,
     );
     commitLocalState(nextStudents, quizzes);
   }
 
   async function handleDeleteStudent(studentId: string) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => deleteStudentApi(studentId));
+      await runCloudMutation((cid) => deleteStudentApi(studentId, cid));
       return;
     }
-    const nextStudents = students.filter((s) => s.id !== studentId);
+    const nextStudents = students.filter(
+      (s) => !(s.id === studentId && s.classId === activeClassId),
+    );
     const nextQuizzes = quizzes.map((q) => {
+      if (q.classId !== activeClassId) return q;
       const hasScore = Object.prototype.hasOwnProperty.call(q.scores, studentId);
       const hasColor = Boolean(
         q.cellColors && Object.prototype.hasOwnProperty.call(q.cellColors, studentId),
@@ -415,7 +734,7 @@ function GradebookApp() {
       setApiErrorBanner(null);
       try {
         const res = await generateParentCodeApi(studentId);
-        await refreshCloudGradebook();
+        await refreshCloudGradebook(activeClassId);
         return {
           studentId: res.studentId,
           name: res.name,
@@ -432,7 +751,7 @@ function GradebookApp() {
       }
     }
 
-    const target = students.find((s) => s.id === studentId);
+    const target = activeStudents.find((s) => s.id === studentId);
     if (!target) throw new Error('学生不存在');
     const code = generateParentCode();
     const salt = generateParentCodeSalt();
@@ -444,7 +763,7 @@ function GradebookApp() {
     const parentAppUrl = getPreviewParentAppUrl();
     const nextVersion = (target.codeVersion ?? 0) + 1;
     const nextStudents = students.map((s) =>
-      s.id === studentId
+      s.id === studentId && s.classId === activeClassId
         ? {
             ...s,
             hasParentCode: true,
@@ -457,7 +776,7 @@ function GradebookApp() {
         : s,
     );
     setStudents(nextStudents);
-    savePreviewGradebook(nextStudents, quizzes);
+    savePreviewGradebook(classes, nextStudents, quizzes, activeClassId);
     return {
       studentId: target.id,
       name: target.name,
@@ -471,8 +790,8 @@ function GradebookApp() {
     if (storageMode === 'cloudflare') {
       setApiErrorBanner(null);
       try {
-        const res = await batchGenerateParentCodesApi();
-        await refreshCloudGradebook();
+        const res = await batchGenerateParentCodesApi(activeClassId);
+        await refreshCloudGradebook(activeClassId);
         return res.items;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -483,7 +802,7 @@ function GradebookApp() {
       }
     }
 
-    const targets = students.filter((s) => getParentAccessStatus(s) === 'unset');
+    const targets = activeStudents.filter((s) => getParentAccessStatus(s) === 'unset');
     if (targets.length === 0) return [];
 
     const parentAppUrl = getPreviewParentAppUrl();
@@ -506,6 +825,7 @@ function GradebookApp() {
 
     const now = Date.now();
     const nextStudents = students.map((s) => {
+      if (s.classId !== activeClassId) return s;
       const item = generatedById.get(s.id);
       if (!item) return s;
       return {
@@ -519,7 +839,7 @@ function GradebookApp() {
       };
     });
     setStudents(nextStudents);
-    savePreviewGradebook(nextStudents, quizzes);
+    savePreviewGradebook(classes, nextStudents, quizzes, activeClassId);
     return targets.map((t) => generatedById.get(t.id)!);
   }
 
@@ -528,7 +848,7 @@ function GradebookApp() {
       setApiErrorBanner(null);
       try {
         await toggleParentAccessApi(studentId, enabled);
-        await refreshCloudGradebook();
+        await refreshCloudGradebook(activeClassId);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
@@ -540,10 +860,12 @@ function GradebookApp() {
     }
 
     const nextStudents = students.map((s) =>
-      s.id === studentId ? { ...s, parentEnabled: enabled, updatedAtMs: Date.now() } : s,
+      s.id === studentId && s.classId === activeClassId
+        ? { ...s, parentEnabled: enabled, updatedAtMs: Date.now() }
+        : s,
     );
     setStudents(nextStudents);
-    savePreviewGradebook(nextStudents, quizzes);
+    savePreviewGradebook(classes, nextStudents, quizzes, activeClassId);
   }
 
   async function handleViewQrCode(studentId: string) {
@@ -569,7 +891,7 @@ function GradebookApp() {
       return;
     }
 
-    const target = students.find((s) => s.id === studentId);
+    const target = activeStudents.find((s) => s.id === studentId);
     if (!target) {
       setQrModalError('学生不存在');
       setQrModalLoading(false);
@@ -583,10 +905,10 @@ function GradebookApp() {
       await hashQrToken(salt, qrToken);
       localQrTokensRef.current.set(studentId, qrToken);
       const nextStudents = students.map((s) =>
-        s.id === studentId ? { ...s, hasQrToken: true } : s,
+        s.id === studentId && s.classId === activeClassId ? { ...s, hasQrToken: true } : s,
       );
       setStudents(nextStudents);
-      savePreviewGradebook(nextStudents, quizzes);
+      savePreviewGradebook(classes, nextStudents, quizzes, activeClassId);
     }
 
     const parentAppUrl = getPreviewParentAppUrl();
@@ -612,7 +934,7 @@ function GradebookApp() {
 
     if (storageMode === 'cloudflare') {
       try {
-        const res = await fetchBatchQrCodesApi();
+        const res = await fetchBatchQrCodesApi(activeClassId);
         setBatchQrResult(res);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -629,7 +951,7 @@ function GradebookApp() {
 
     const parentAppUrl = getPreviewParentAppUrl();
     const items = await Promise.all(
-      students.map(async (student) => {
+      activeStudents.map(async (student) => {
         let qrToken = localQrTokensRef.current.get(student.id);
         if (!qrToken) {
           qrToken = generateQrToken();
@@ -676,11 +998,11 @@ function GradebookApp() {
     scores: Record<string, number>;
   }) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(async () => {
+      await runCloudMutation(async (cid) => {
         if (input.quizId) {
-          await updateQuizApi(input.quizId, input);
+          await updateQuizApi(input.quizId, { ...input, classId: cid });
         } else {
-          await createQuizApi(input);
+          await createQuizApi({ ...input, classId: cid });
         }
       });
       return;
@@ -695,7 +1017,7 @@ function GradebookApp() {
     let nextQuizzes: Quiz[];
     if (input.quizId) {
       nextQuizzes = quizzes.map((q) =>
-        q.id === input.quizId
+        q.id === input.quizId && q.classId === activeClassId
           ? {
               ...q,
               title: safeTitle,
@@ -709,6 +1031,7 @@ function GradebookApp() {
     } else {
       const created: Quiz = {
         id: `local_quiz_${now}`,
+        classId: activeClassId,
         ownerId: 'local',
         title: safeTitle,
         date: input.date,
@@ -725,12 +1048,12 @@ function GradebookApp() {
 
   async function handleDeleteQuiz(quizId: string) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => deleteQuizApi(quizId));
+      await runCloudMutation((cid) => deleteQuizApi(quizId, cid));
       return;
     }
     commitLocalState(
       students,
-      quizzes.filter((q) => q.id !== quizId),
+      quizzes.filter((q) => !(q.id === quizId && q.classId === activeClassId)),
     );
   }
 
@@ -740,12 +1063,14 @@ function GradebookApp() {
     score: number | null,
   ) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => updateQuizCellScoreApi(quizId, studentId, score));
+      await runCloudMutation((cid) =>
+        updateQuizCellScoreApi(quizId, studentId, score, cid),
+      );
       return;
     }
 
     const nextQuizzes = quizzes.map((q) => {
-      if (q.id !== quizId) return q;
+      if (q.id !== quizId || q.classId !== activeClassId) return q;
       const nextScores = { ...q.scores };
       if (score === null) {
         delete nextScores[studentId];
@@ -763,12 +1088,14 @@ function GradebookApp() {
     color: string | null,
   ) {
     if (storageMode === 'cloudflare') {
-      await runCloudMutation(() => updateQuizCellColorApi(quizId, studentId, color));
+      await runCloudMutation((cid) =>
+        updateQuizCellColorApi(quizId, studentId, color, cid),
+      );
       return;
     }
 
     const nextQuizzes = quizzes.map((q) => {
-      if (q.id !== quizId) return q;
+      if (q.id !== quizId || q.classId !== activeClassId) return q;
       const nextColors = { ...(q.cellColors ?? {}) };
       if (color === null) {
         delete nextColors[studentId];
@@ -789,10 +1116,11 @@ function GradebookApp() {
     if (storageMode !== 'cloudflare') {
       throw new Error('当前为本地预览模式，无法写入数据库');
     }
+    const targetClassId = activeClassId;
     setApiErrorBanner(null);
-    const prevSnapshot = cloneSnapshot(students, quizzes);
-    const result = await applyAiEditsApi(actions);
-    await refreshCloudGradebook();
+    const prevSnapshot = cloneSnapshot(targetClassId, students, quizzes);
+    const result = await applyAiEditsApi(actions, targetClassId);
+    await refreshCloudGradebook(targetClassId);
     setUndoSnapshot(prevSnapshot);
     showToast('saved');
     return result;
@@ -820,12 +1148,24 @@ function GradebookApp() {
     <div id="app-shell" className="min-h-screen bg-[var(--bg-page)] text-[var(--text-primary)] flex flex-col">
       {/* Top Navigation Bar */}
       <header className="bg-[var(--bg-card)] border-b border-[var(--border-default)] sticky top-0 z-40">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between md:justify-normal gap-4">
-          {/* Zone 1: Brand Wordmark */}
-          <div className="flex items-center justify-start min-w-0">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex md:grid md:grid-cols-[1fr_auto_1fr] items-center justify-between md:justify-normal gap-2 sm:gap-4">
+          {/* Zone 1: Brand Wordmark + Class Selector */}
+          <div className="flex items-center justify-start gap-2.5 min-w-0">
             <span className="text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
               小测成绩
             </span>
+            {classes.length > 0 && (
+              <ClassSelector
+                classes={classes}
+                activeClassId={activeClassId}
+                onSelectClass={handleSelectClass}
+                onCreateClass={handleCreateClass}
+                onCopyClass={handleCopyClass}
+                onRenameClass={handleRenameClass}
+                onDeleteClass={handleDeleteClass}
+                disabled={storageMode === 'cloudflare' && dataLoading}
+              />
+            )}
           </div>
 
           {/* Zone 2: Dual Tab Navigation (Desktop — dead center) */}
@@ -860,14 +1200,14 @@ function GradebookApp() {
           </nav>
 
           {/* Zone 3: AI Mode + Theme Switcher + Auth Action / Mode Label */}
-          <div className="flex items-center justify-end gap-2 shrink-0">
+          <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() =>
                 setActiveTab((prev) => (prev === 'ai' ? 'gradebook' : 'ai'))
               }
               aria-pressed={activeTab === 'ai'}
-              className={`inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'ai'
                   ? 'text-[var(--accent-fg)] bg-[var(--accent)] border-[var(--accent)] hover:bg-[var(--accent-hover)]'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border-[var(--border-default)]'
@@ -888,11 +1228,12 @@ function GradebookApp() {
             {storageMode === 'cloudflare' ? (
               <button
                 type="button"
+                aria-label="退出登录"
                 onClick={() => void handleLogout()}
-                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] bg-[var(--bg-page)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)] rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <LogOut className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                退出登录
+                <span className="hidden sm:inline">退出登录</span>
               </button>
             ) : (
               <span className="text-xs text-[var(--text-muted)] whitespace-nowrap hidden sm:inline">
@@ -952,7 +1293,7 @@ function GradebookApp() {
 
         {activeTab === 'gradebook' ? (
           <GradebookTable
-            students={students}
+            students={activeStudents}
             quizzes={sortedQuizzes}
             loading={storageMode === 'cloudflare' && dataLoading}
             resolvedTheme={resolvedTheme}
@@ -975,7 +1316,7 @@ function GradebookApp() {
           />
         ) : activeTab === 'analytics' ? (
           <AnalyticsView
-            students={students}
+            students={activeStudents}
             quizzes={sortedQuizzes}
             selectedStudentId={selectedStudentId}
             onSelectStudent={(id) => setSelectedStudentId(id)}
@@ -983,7 +1324,10 @@ function GradebookApp() {
           />
         ) : (
           <AiModeView
-            students={students}
+            key={activeClassId}
+            classId={activeClassId}
+            className={activeClass?.name ?? ''}
+            students={activeStudents}
             quizzes={sortedQuizzes}
             storageMode={storageMode === 'cloudflare' ? 'cloudflare' : 'local'}
             onApplyActions={handleApplyAiActions}
@@ -997,7 +1341,7 @@ function GradebookApp() {
       <StudentManagerModal
         isOpen={studentModalOpen}
         onClose={() => setStudentModalOpen(false)}
-        students={students}
+        students={activeStudents}
         onAddStudents={handleAddStudents}
         onRenameStudent={handleRenameStudent}
         onDeleteStudent={handleDeleteStudent}
@@ -1016,7 +1360,7 @@ function GradebookApp() {
           setQuizModalOpen(false);
           setEditingQuiz(null);
         }}
-        students={students}
+        students={activeStudents}
         editingQuiz={editingQuiz}
         onSaveQuiz={handleSaveQuiz}
       />

@@ -7,6 +7,11 @@ import type {
 
 export const AI_CHAT_STORAGE_KEY = 'jianji_ai_chat_history_v1';
 
+export function getAiChatStorageKey(classId?: string | null): string {
+  const trimmed = typeof classId === 'string' ? classId.trim() : '';
+  return trimmed ? `${AI_CHAT_STORAGE_KEY}_${trimmed}` : AI_CHAT_STORAGE_KEY;
+}
+
 const MAX_CONTEXT_HISTORY_MESSAGES = 20;
 const MAX_CONTEXT_ENTRY_CHARS = 2000;
 

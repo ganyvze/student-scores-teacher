@@ -4,15 +4,18 @@ import type { Quiz, Student } from '../types/gradebook';
 import {
   buildClassChartSeries,
   buildStudentChartSeries,
+  buildUniqueCopyClassName,
   calculateBoxPlotStats,
   calculateQuizClassAverage,
   calculateStudentAverage,
+  CLASS_NAME_MAX_LENGTH,
   computeClassMetrics,
   computeStudentMetrics,
   generateGradebookCsv,
   getQuizFullScoreNames,
   parseScoreInput,
   parseStudentNamesBatch,
+  sortClassesByName,
   sortQuizzesChronologically,
 } from './gradebookLogic';
 
@@ -243,5 +246,39 @@ test('buildClassChartSeries returns class averages, full-score counts, and box p
   assert.equal(series[2].attendedCount, 5);
   assert.equal(series[2].rawBoxPlot?.median, 43);
   assert.equal(series[2].percentBoxPlot?.median, 86);
+});
+
+test('sortClassesByName sorts classes naturally by name ascending', () => {
+  const sorted = sortClassesByName([
+    { id: '1', name: '高一(10)班', createdAtMs: 1 },
+    { id: '2', name: '高一(2)班', createdAtMs: 2 },
+    { id: '3', name: '高一(1)班', createdAtMs: 3 },
+    { id: '4', name: 'Class B', createdAtMs: 4 },
+    { id: '5', name: 'Class A', createdAtMs: 5 },
+  ]);
+  assert.deepEqual(
+    sorted.map((c) => c.name),
+    ['高一(1)班', '高一(2)班', '高一(10)班', 'Class A', 'Class B'],
+  );
+});
+
+test('buildUniqueCopyClassName generates incremental unique names within max length', () => {
+  assert.equal(
+    buildUniqueCopyClassName('高一(1)班', ['高一(1)班']),
+    '高一(1)班 (副本)',
+  );
+  assert.equal(
+    buildUniqueCopyClassName('高一(1)班', ['高一(1)班', '高一(1)班 (副本)']),
+    '高一(1)班 (副本 2)',
+  );
+  assert.equal(
+    buildUniqueCopyClassName('高一(1)班', ['高一(1)班', '高一(1)班 (副本)', '高一(1)班 (副本 2)']),
+    '高一(1)班 (副本 3)',
+  );
+
+  const longName = '甲'.repeat(CLASS_NAME_MAX_LENGTH);
+  const copyLong = buildUniqueCopyClassName(longName, [longName]);
+  assert.equal(copyLong.length <= CLASS_NAME_MAX_LENGTH, true);
+  assert.equal(copyLong.endsWith(' (副本)'), true);
 });
 

@@ -1,5 +1,12 @@
+export interface GradeClass {
+  id: string;
+  name: string;
+  createdAtMs: number;
+}
+
 export interface Student {
   id: string;
+  classId?: string;
   ownerId: string;
   name: string;
   isSample: boolean;
@@ -50,6 +57,7 @@ export type ParentAccessStatus = 'unset' | 'enabled' | 'disabled';
 
 export interface Quiz {
   id: string;
+  classId?: string;
   ownerId: string;
   title: string;
   date: string; // YYYY-MM-DD

@@ -42,8 +42,15 @@ interface SessionPayload {
   nonce: string;
 }
 
+interface ClassRow {
+  id: number;
+  name: string;
+  created_at: number | null;
+}
+
 interface StudentRow {
   id: number;
+  class_id: number | null;
   name: string;
   parent_code_hash: string | null;
   parent_code_salt: string | null;
@@ -58,6 +65,7 @@ interface StudentRow {
 
 interface QuizRow {
   id: number;
+  class_id: number | null;
   title: string;
   quiz_date: string;
   max_score: number;
@@ -86,6 +94,8 @@ const SESSION_COOKIE_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60;
 const LOGIN_MAX_FAILED_ATTEMPTS = 5;
 const LOGIN_LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
+const DEFAULT_CLASS_NAME = '默认班级';
+const CLASS_NAME_MAX_LENGTH = 40;
 const STUDENT_NAME_MAX_LENGTH = 40;
 const QUIZ_TITLE_MAX_LENGTH = 60;
 const QUIZ_MAX_SCORE_LIMIT = 1000;
@@ -100,6 +110,7 @@ const QR_TOKEN_BYTES = 24;
 const QR_AES_IV_BYTES = 12;
 
 const REQUIRED_STUDENT_COLUMNS: Array<{ name: string; definition: string }> = [
+  { name: 'class_id', definition: 'INTEGER DEFAULT 1' },
   { name: 'parent_code_hash', definition: 'TEXT' },
   { name: 'parent_code_salt', definition: 'TEXT' },
   { name: 'qr_token_hash', definition: 'TEXT' },
@@ -489,8 +500,16 @@ function getClientIp(request: Request): string {
 export async function ensureSchema(db: D1Database): Promise<void> {
   await db.batch([
     db.prepare(
+      `CREATE TABLE IF NOT EXISTS classes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        created_at INTEGER
+      )`,
+    ),
+    db.prepare(
       `CREATE TABLE IF NOT EXISTS students (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        class_id INTEGER NOT NULL DEFAULT 1,
         name TEXT NOT NULL,
         parent_code_hash TEXT,
         parent_code_salt TEXT,
@@ -506,6 +525,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     db.prepare(
       `CREATE TABLE IF NOT EXISTS quizzes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        class_id INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,
         quiz_date TEXT NOT NULL,
         max_score REAL NOT NULL DEFAULT 100,
@@ -540,6 +560,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     ),
   ]);
 
+  let migratedClassColumn = false;
+
   // Auto-migrate legacy students tables by checking PRAGMA table_info(students)
   const pragmaRes = await db
     .prepare('PRAGMA table_info(students)')
@@ -551,7 +573,18 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       await db
         .prepare(`ALTER TABLE students ADD COLUMN ${col.name} ${col.definition}`)
         .run();
+      if (col.name === 'class_id') migratedClassColumn = true;
     }
+  }
+
+  // Auto-migrate legacy quizzes tables by checking PRAGMA table_info(quizzes)
+  const quizzesPragmaRes = await db
+    .prepare('PRAGMA table_info(quizzes)')
+    .all<{ name: string }>();
+  const existingQuizColumns = new Set((quizzesPragmaRes.results ?? []).map((col) => col.name));
+  if (!existingQuizColumns.has('class_id')) {
+    await db.prepare('ALTER TABLE quizzes ADD COLUMN class_id INTEGER DEFAULT 1').run();
+    migratedClassColumn = true;
   }
 
   // Auto-migrate legacy scores tables by checking PRAGMA table_info(scores)
@@ -562,6 +595,123 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   if (!existingScoreColumns.has('cell_color')) {
     await db.prepare('ALTER TABLE scores ADD COLUMN cell_color TEXT').run();
   }
+
+  // Ensure at least one default class exists and backfill legacy rows with NULL class_id
+  const classesRes = await db
+    .prepare('SELECT id, name, created_at FROM classes ORDER BY id ASC')
+    .all<ClassRow>();
+  const existingClasses = classesRes.results ?? [];
+  let defaultClassId: number | null =
+    existingClasses.length > 0 ? Number(existingClasses[0].id) : null;
+
+  if (defaultClassId === null) {
+    const insertDefaultRes = await db
+      .prepare('INSERT INTO classes (name, created_at) VALUES (?, ?)')
+      .bind(DEFAULT_CLASS_NAME, Date.now())
+      .run();
+    defaultClassId = Number(insertDefaultRes.meta?.last_row_id ?? 1) || 1;
+    migratedClassColumn = true;
+  }
+
+  if (migratedClassColumn) {
+    await db.batch([
+      db.prepare('UPDATE students SET class_id = ? WHERE class_id IS NULL').bind(defaultClassId),
+      db.prepare('UPDATE quizzes SET class_id = ? WHERE class_id IS NULL').bind(defaultClassId),
+    ]);
+  }
+}
+
+interface ApiClassItem {
+  id: string;
+  name: string;
+  createdAtMs: number;
+}
+
+function sortClassItemsByName(items: ApiClassItem[]): ApiClassItem[] {
+  return [...items].sort((a, b) => {
+    const cmp = a.name.trim().localeCompare(b.name.trim(), 'zh-Hans-CN', {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    if (cmp !== 0) return cmp;
+    return Number(a.id) - Number(b.id);
+  });
+}
+
+function buildUniqueCopyClassName(sourceName: string, existingNames: string[]): string {
+  const existingSet = new Set(existingNames.map((n) => n.trim()));
+  const base = sourceName.trim() || DEFAULT_CLASS_NAME;
+
+  const formatWithSuffix = (suffix: string): string => {
+    const maxBaseLen = Math.max(1, CLASS_NAME_MAX_LENGTH - suffix.length);
+    return `${base.slice(0, maxBaseLen).trimEnd()}${suffix}`.slice(0, CLASS_NAME_MAX_LENGTH);
+  };
+
+  const first = formatWithSuffix(' (副本)');
+  if (!existingSet.has(first)) return first;
+
+  for (let i = 2; i <= 500; i++) {
+    const candidate = formatWithSuffix(` (副本 ${i})`);
+    if (!existingSet.has(candidate)) return candidate;
+  }
+  return formatWithSuffix(` (${Date.now()})`);
+}
+
+async function listSortedClasses(db: D1Database): Promise<ApiClassItem[]> {
+  const res = await db
+    .prepare('SELECT id, name, created_at FROM classes ORDER BY id ASC')
+    .all<ClassRow>();
+  const now = Date.now();
+  const items: ApiClassItem[] = (res.results ?? []).map((row) => ({
+    id: String(row.id),
+    name: row.name,
+    createdAtMs: Number(row.created_at ?? now),
+  }));
+  return sortClassItemsByName(items);
+}
+
+async function resolveTargetClass(
+  db: D1Database,
+  rawClassId: unknown,
+): Promise<
+  | { ok: true; classId: number; targetClass: ApiClassItem; classes: ApiClassItem[] }
+  | { ok: false; status: number; error: string }
+> {
+  const classes = await listSortedClasses(db);
+  if (classes.length === 0) {
+    return { ok: false, status: 500, error: '尚未初始化班级数据' };
+  }
+
+  const hasExplicit =
+    (typeof rawClassId === 'string' && rawClassId.trim().length > 0) ||
+    (typeof rawClassId === 'number' && Number.isFinite(rawClassId));
+
+  if (!hasExplicit) {
+    const first = classes[0];
+    return {
+      ok: true,
+      classId: Number(first.id),
+      targetClass: first,
+      classes,
+    };
+  }
+
+  const parsedId = parseFlexiblePositiveIntId(rawClassId);
+  if (parsedId === null) {
+    return { ok: false, status: 400, error: '无效的班级 ID' };
+  }
+
+  const found = classes.find((c) => Number(c.id) === parsedId);
+  if (!found) {
+    return { ok: false, status: 404, error: '班级不存在' };
+  }
+
+  return {
+    ok: true,
+    classId: parsedId,
+    targetClass: found,
+    classes,
+  };
 }
 
 function roundToOneDecimal(val: number): number {
@@ -771,27 +921,307 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const db = env.DB;
   await ensureSchema(db);
 
-  // GET /api/gradebook (never returns parent_code_hash or parent_code_salt)
-  if (path === '/api/gradebook' && method === 'GET') {
+  // GET /api/classes (sorted by class name)
+  if (path === '/api/classes' && method === 'GET') {
+    const classes = await listSortedClasses(db);
+    return jsonResponse({ ok: true, classes });
+  }
+
+  // POST /api/classes (create a new independent class)
+  if (path === '/api/classes' && method === 'POST') {
+    const body = await readJsonBody<{ name?: unknown }>(request);
+    const name =
+      typeof body?.name === 'string' ? body.name.trim().slice(0, CLASS_NAME_MAX_LENGTH) : '';
+    if (!name) {
+      return jsonResponse({ error: '请输入班级名称' }, 400);
+    }
+
+    const duplicate = await db
+      .prepare('SELECT id FROM classes WHERE TRIM(name) = ?')
+      .bind(name)
+      .first<{ id: number }>();
+    if (duplicate) {
+      return jsonResponse({ error: '已存在同名班级' }, 409);
+    }
+
     const now = Date.now();
-    const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
+    const insertRes = await db
+      .prepare('INSERT INTO classes (name, created_at) VALUES (?, ?)')
+      .bind(name, now)
+      .run();
+    const id = String(insertRes.meta?.last_row_id ?? 1);
+
+    return jsonResponse(
+      {
+        ok: true,
+        classItem: { id, name, createdAtMs: now },
+      },
+      201,
+    );
+  }
+
+  // POST /api/classes/:id/copy (duplicate class students, quizzes, scores, and cell colors without parent credentials)
+  const classCopyMatch = path.match(/^\/api\/classes\/(\d{1,18})\/copy$/);
+  if (classCopyMatch && method === 'POST') {
+    const sourceClassId = parsePositiveIntId(classCopyMatch[1]);
+    if (sourceClassId === null) {
+      return jsonResponse({ error: '无效的班级 ID' }, 400);
+    }
+
+    const classes = await listSortedClasses(db);
+    const sourceClass = classes.find((c) => Number(c.id) === sourceClassId);
+    if (!sourceClass) {
+      return jsonResponse({ error: '班级不存在' }, 404);
+    }
+
+    const body = await readJsonBody<{ name?: unknown }>(request);
+    let targetName = '';
+    if (typeof body?.name === 'string' && body.name.trim()) {
+      targetName = body.name.trim().slice(0, CLASS_NAME_MAX_LENGTH);
+      const duplicate = await db
+        .prepare('SELECT id FROM classes WHERE TRIM(name) = ?')
+        .bind(targetName)
+        .first<{ id: number }>();
+      if (duplicate) {
+        return jsonResponse({ error: '已存在同名班级' }, 409);
+      }
+    } else {
+      targetName = buildUniqueCopyClassName(
+        sourceClass.name,
+        classes.map((c) => c.name),
+      );
+    }
+
+    const [srcStudentsRes, srcQuizzesRes, srcScoresRes] = await Promise.all([
       db
         .prepare(
-          `SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
-                  code_version, parent_enabled, failed_attempts, lock_until, created_at
+          `SELECT id, name, created_at
            FROM students
+           WHERE class_id = ?
            ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
         )
-        .all<StudentRow>(),
+        .bind(sourceClassId)
+        .all<{ id: number; name: string; created_at: number | null }>(),
       db
         .prepare(
           `SELECT id, title, quiz_date, max_score, created_at
            FROM quizzes
+           WHERE class_id = ?
            ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC`,
         )
+        .bind(sourceClassId)
+        .all<{
+          id: number;
+          title: string;
+          quiz_date: string;
+          max_score: number;
+          created_at: number | null;
+        }>(),
+      db
+        .prepare(
+          `SELECT sc.student_id, sc.quiz_id, sc.score, sc.cell_color
+           FROM scores sc
+           INNER JOIN quizzes q ON q.id = sc.quiz_id
+           INNER JOIN students st ON st.id = sc.student_id
+           WHERE q.class_id = ? AND st.class_id = ?`,
+        )
+        .bind(sourceClassId, sourceClassId)
+        .all<{
+          student_id: number;
+          quiz_id: number;
+          score: number | null;
+          cell_color: string | null;
+        }>(),
+    ]);
+
+    const now = Date.now();
+    const insertClassRes = await db
+      .prepare('INSERT INTO classes (name, created_at) VALUES (?, ?)')
+      .bind(targetName, now)
+      .run();
+    const newClassId = Number(insertClassRes.meta?.last_row_id ?? 0);
+    if (!Number.isSafeInteger(newClassId) || newClassId <= 0) {
+      return jsonResponse({ error: '复制班级失败' }, 500);
+    }
+
+    const studentIdMap = new Map<number, number>();
+    const srcStudents = srcStudentsRes.results ?? [];
+    for (let i = 0; i < srcStudents.length; i++) {
+      const stu = srcStudents[i];
+      const res = await db
+        .prepare(
+          `INSERT INTO students (
+             class_id, name, code_version, parent_enabled, failed_attempts, lock_until, created_at
+           ) VALUES (?, ?, 1, 1, 0, NULL, ?)`,
+        )
+        .bind(newClassId, stu.name, Number(stu.created_at ?? now + i))
+        .run();
+      const newStudentId = Number(res.meta?.last_row_id ?? 0);
+      if (Number.isSafeInteger(newStudentId) && newStudentId > 0) {
+        studentIdMap.set(Number(stu.id), newStudentId);
+      }
+    }
+
+    const quizIdMap = new Map<number, number>();
+    const srcQuizzes = srcQuizzesRes.results ?? [];
+    for (let i = 0; i < srcQuizzes.length; i++) {
+      const qz = srcQuizzes[i];
+      const res = await db
+        .prepare(
+          'INSERT INTO quizzes (class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .bind(newClassId, qz.title, qz.quiz_date, Number(qz.max_score), Number(qz.created_at ?? now + i))
+        .run();
+      const newQuizId = Number(res.meta?.last_row_id ?? 0);
+      if (Number.isSafeInteger(newQuizId) && newQuizId > 0) {
+        quizIdMap.set(Number(qz.id), newQuizId);
+      }
+    }
+
+    const scoreStatements: D1PreparedStatement[] = [];
+    for (const sc of srcScoresRes.results ?? []) {
+      const mappedStudentId = studentIdMap.get(Number(sc.student_id));
+      const mappedQuizId = quizIdMap.get(Number(sc.quiz_id));
+      if (!mappedStudentId || !mappedQuizId) continue;
+      const cleanColor = normalizeCellColor(sc.cell_color);
+      const cleanScore =
+        sc.score !== null && sc.score !== undefined && Number.isFinite(Number(sc.score))
+          ? Number(sc.score)
+          : null;
+      if (cleanScore === null && cleanColor === null) continue;
+      scoreStatements.push(
+        db
+          .prepare(
+            'INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .bind(mappedStudentId, mappedQuizId, cleanScore, cleanColor, now),
+      );
+    }
+
+    if (scoreStatements.length > 0) {
+      await db.batch(scoreStatements);
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        classItem: { id: String(newClassId), name: targetName, createdAtMs: now },
+      },
+      201,
+    );
+  }
+
+  // PATCH or DELETE /api/classes/:id
+  const classMatch = path.match(/^\/api\/classes\/(\d{1,18})$/);
+  if (classMatch) {
+    const targetClassId = parsePositiveIntId(classMatch[1]);
+    if (targetClassId === null) {
+      return jsonResponse({ error: '无效的班级 ID' }, 400);
+    }
+
+    const allClasses = await listSortedClasses(db);
+    const existingClass = allClasses.find((c) => Number(c.id) === targetClassId);
+    if (!existingClass) {
+      return jsonResponse({ error: '班级不存在' }, 404);
+    }
+
+    if (method === 'PATCH') {
+      const body = await readJsonBody<{ name?: unknown }>(request);
+      const name =
+        typeof body?.name === 'string' ? body.name.trim().slice(0, CLASS_NAME_MAX_LENGTH) : '';
+      if (!name) {
+        return jsonResponse({ error: '请输入班级名称' }, 400);
+      }
+
+      const duplicate = await db
+        .prepare('SELECT id FROM classes WHERE TRIM(name) = ? AND id != ?')
+        .bind(name, targetClassId)
+        .first<{ id: number }>();
+      if (duplicate) {
+        return jsonResponse({ error: '已存在同名班级' }, 409);
+      }
+
+      await db
+        .prepare('UPDATE classes SET name = ? WHERE id = ?')
+        .bind(name, targetClassId)
+        .run();
+
+      return jsonResponse({
+        ok: true,
+        classItem: {
+          id: String(targetClassId),
+          name,
+          createdAtMs: existingClass.createdAtMs,
+        },
+      });
+    }
+
+    if (method === 'DELETE') {
+      if (allClasses.length <= 1) {
+        return jsonResponse({ error: '至少保留一个班级' }, 400);
+      }
+
+      await db.batch([
+        db
+          .prepare(
+            `DELETE FROM scores
+             WHERE student_id IN (SELECT id FROM students WHERE class_id = ?)
+                OR quiz_id IN (SELECT id FROM quizzes WHERE class_id = ?)`,
+          )
+          .bind(targetClassId, targetClassId),
+        db.prepare('DELETE FROM quizzes WHERE class_id = ?').bind(targetClassId),
+        db.prepare('DELETE FROM students WHERE class_id = ?').bind(targetClassId),
+        db.prepare('DELETE FROM classes WHERE id = ?').bind(targetClassId),
+      ]);
+
+      const remaining = allClasses.filter((c) => Number(c.id) !== targetClassId);
+      return jsonResponse({
+        ok: true,
+        deletedClassId: String(targetClassId),
+        nextClassId: remaining[0]?.id ?? null,
+        classes: remaining,
+      });
+    }
+  }
+
+  // GET /api/gradebook (scoped strictly by classId; never returns parent_code_hash or parent_code_salt)
+  if (path === '/api/gradebook' && method === 'GET') {
+    const resolved = await resolveTargetClass(db, url.searchParams.get('classId'));
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId, classes } = resolved;
+
+    const now = Date.now();
+    const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+                  code_version, parent_enabled, failed_attempts, lock_until, created_at
+           FROM students
+           WHERE class_id = ?
+           ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
+        )
+        .bind(classId)
+        .all<StudentRow>(),
+      db
+        .prepare(
+          `SELECT id, class_id, title, quiz_date, max_score, created_at
+           FROM quizzes
+           WHERE class_id = ?
+           ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC`,
+        )
+        .bind(classId)
         .all<QuizRow>(),
       db
-        .prepare('SELECT id, student_id, quiz_id, score, cell_color, updated_at FROM scores')
+        .prepare(
+          `SELECT sc.id, sc.student_id, sc.quiz_id, sc.score, sc.cell_color, sc.updated_at
+           FROM scores sc
+           INNER JOIN quizzes q ON q.id = sc.quiz_id
+           INNER JOIN students st ON st.id = sc.student_id
+           WHERE q.class_id = ? AND st.class_id = ?`,
+        )
+        .bind(classId, classId)
         .all<ScoreRow>(),
     ]);
 
@@ -830,6 +1260,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const createdAtMs = Number(row.created_at ?? now);
       return {
         id: String(row.id),
+        classId: String(row.class_id ?? classId),
         ownerId: 'd1',
         name: row.name,
         isSample: false,
@@ -851,6 +1282,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const cellColors = colorMapByQuiz.get(quizKey);
       return {
         id: quizKey,
+        classId: String(row.class_id ?? classId),
         ownerId: 'd1',
         title: row.title,
         date: row.quiz_date,
@@ -863,12 +1295,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       };
     });
 
-    return jsonResponse({ students, quizzes });
+    return jsonResponse({ classId: String(classId), classes, students, quizzes });
   }
 
-  // POST /api/gradebook/restore (preserves existing parent_code_* credentials!)
+  // POST /api/gradebook/restore (scoped strictly to target classId & preserves parent_code_* credentials!)
   if (path === '/api/gradebook/restore' && method === 'POST') {
     const body = await readJsonBody<{
+      classId?: unknown;
       students?: unknown;
       quizzes?: unknown;
     }>(request);
@@ -877,18 +1310,42 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '恢复数据格式无效' }, 400);
     }
 
-    const existingRes = await db
-      .prepare(
-        `SELECT id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
-                code_version, parent_enabled, failed_attempts, lock_until, created_at
-         FROM students`,
-      )
-      .all<StudentRow>();
+    const resolved = await resolveTargetClass(db, body.classId);
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
+    const [existingRes, existingQuizzesRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+                  code_version, parent_enabled, failed_attempts, lock_until, created_at
+           FROM students`,
+        )
+        .all<StudentRow>(),
+      db.prepare('SELECT id, class_id FROM quizzes').all<{ id: number; class_id: number | null }>(),
+    ]);
+
+    const otherClassStudentIds = new Set<number>();
     const credsById = new Map<number, StudentRow>();
     const credsByName = new Map<string, StudentRow>();
     for (const row of existingRes.results ?? []) {
-      credsById.set(Number(row.id), row);
-      credsByName.set(row.name.trim(), row);
+      const rowClassId = Number(row.class_id ?? classId);
+      if (rowClassId !== classId) {
+        otherClassStudentIds.add(Number(row.id));
+      } else {
+        credsById.set(Number(row.id), row);
+        credsByName.set(row.name.trim(), row);
+      }
+    }
+
+    const otherClassQuizIds = new Set<number>();
+    for (const row of existingQuizzesRes.results ?? []) {
+      const rowClassId = Number(row.class_id ?? classId);
+      if (rowClassId !== classId) {
+        otherClassQuizIds.add(Number(row.id));
+      }
     }
 
     const now = Date.now();
@@ -909,7 +1366,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         typeof raw.name === 'string'
           ? raw.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
           : '';
-      if (id === null || !name || validStudentIds.has(id)) {
+      if (id === null || !name || validStudentIds.has(id) || otherClassStudentIds.has(id)) {
         return jsonResponse({ error: '学生恢复数据无效' }, 400);
       }
       if (seenNames.has(name)) {
@@ -940,7 +1397,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!item || typeof item !== 'object') continue;
       const raw = item as Record<string, unknown>;
       const id = typeof raw.id === 'string' ? parsePositiveIntId(raw.id.trim()) : null;
-      if (id === null || seenQuizIds.has(id)) {
+      if (id === null || seenQuizIds.has(id) || otherClassQuizIds.has(id)) {
         return jsonResponse({ error: '小测恢复数据无效' }, 400);
       }
       const parsed = sanitizeQuizPayload(raw);
@@ -974,9 +1431,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const statements: D1PreparedStatement[] = [
-      db.prepare('DELETE FROM scores'),
-      db.prepare('DELETE FROM quizzes'),
-      db.prepare('DELETE FROM students'),
+      db
+        .prepare(
+          `DELETE FROM scores
+           WHERE student_id IN (SELECT id FROM students WHERE class_id = ?)
+              OR quiz_id IN (SELECT id FROM quizzes WHERE class_id = ?)`,
+        )
+        .bind(classId, classId),
+      db.prepare('DELETE FROM quizzes WHERE class_id = ?').bind(classId),
+      db.prepare('DELETE FROM students WHERE class_id = ?').bind(classId),
     ];
 
     for (const s of cleanStudents) {
@@ -984,12 +1447,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         db
           .prepare(
             `INSERT INTO students (
-               id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
+               id, class_id, name, parent_code_hash, parent_code_salt, qr_token_hash, qr_token_enc,
                code_version, parent_enabled, failed_attempts, lock_until, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .bind(
             s.id,
+            classId,
             s.name,
             s.creds?.parent_code_hash ?? null,
             s.creds?.parent_code_salt ?? null,
@@ -1008,9 +1472,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       statements.push(
         db
           .prepare(
-            'INSERT INTO quizzes (id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)',
+            'INSERT INTO quizzes (id, class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?, ?)',
           )
-          .bind(q.id, q.title, q.date, q.maxScore, q.createdAtMs),
+          .bind(q.id, classId, q.title, q.date, q.maxScore, q.createdAtMs),
       );
       const rowStudentIds = new Set<number>([
         ...Object.keys(q.scores).map((k) => Number(k)),
@@ -1042,15 +1506,23 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true, parentAppUrl });
   }
 
-  // GET /api/students/qr-codes/batch (decrypt existing QR tokens, lazily initialize missing ones without resetting codes)
+  // GET /api/students/qr-codes/batch (scoped by classId; decrypt existing QR tokens without resetting codes)
   if (path === '/api/students/qr-codes/batch' && method === 'GET') {
+    const resolved = await resolveTargetClass(db, url.searchParams.get('classId'));
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
     const parentAppUrl = resolveParentAppUrl(env);
     const rowsRes = await db
       .prepare(
         `SELECT id, name, parent_code_salt, qr_token_hash, qr_token_enc
          FROM students
+         WHERE class_id = ?
          ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
       )
+      .bind(classId)
       .all<Pick<StudentRow, 'id' | 'name' | 'parent_code_salt' | 'qr_token_hash' | 'qr_token_enc'>>();
 
     const rows = rowsRes.results ?? [];
@@ -1100,17 +1572,29 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true, parentAppUrl, items, decryptFailedStudents });
   }
 
-  // POST /api/students/parent-codes/batch (also generates qr_token_hash & qr_token_enc)
+  // POST /api/students/parent-codes/batch (scoped by classId; also generates qr_token_hash & qr_token_enc)
   if (path === '/api/students/parent-codes/batch' && method === 'POST') {
+    const body = await readJsonBody<{ classId?: unknown }>(request);
+    const resolved = await resolveTargetClass(
+      db,
+      body?.classId ?? url.searchParams.get('classId'),
+    );
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
     const parentAppUrl = resolveParentAppUrl(env);
     const unsetRes = await db
       .prepare(
         `SELECT id, name, code_version
          FROM students
-         WHERE parent_code_hash IS NULL OR parent_code_hash = ''
-            OR parent_code_salt IS NULL OR parent_code_salt = ''
+         WHERE class_id = ?
+           AND (parent_code_hash IS NULL OR parent_code_hash = ''
+            OR parent_code_salt IS NULL OR parent_code_salt = '')
          ORDER BY COALESCE(created_at, 0) ASC, id ASC`,
       )
+      .bind(classId)
       .all<{ id: number; name: string; code_version: number | null }>();
 
     const targets = unsetRes.results ?? [];
@@ -1165,9 +1649,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true, items });
   }
 
-  // POST /api/students (enforces trimmed unique student names)
+  // POST /api/students (enforces per-class trimmed unique student names)
   if (path === '/api/students' && method === 'POST') {
-    const body = await readJsonBody<{ names?: unknown }>(request);
+    const body = await readJsonBody<{ classId?: unknown; names?: unknown }>(request);
+    const resolved = await resolveTargetClass(db, body?.classId);
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
     const rawNames = Array.isArray(body?.names) ? body.names : [];
     const trimmedInput = rawNames
       .filter((n): n is string => typeof n === 'string')
@@ -1180,7 +1670,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const existingRes = await db
-      .prepare('SELECT name FROM students')
+      .prepare('SELECT name FROM students WHERE class_id = ?')
+      .bind(classId)
       .all<{ name: string }>();
     const existingSet = new Set((existingRes.results ?? []).map((r) => r.name.trim()));
     const seenInBatch = new Set<string>();
@@ -1203,15 +1694,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       db
         .prepare(
           `INSERT INTO students (
-             name, code_version, parent_enabled, failed_attempts, lock_until, created_at
-           ) VALUES (?, 1, 1, 0, NULL, ?)`,
+             class_id, name, code_version, parent_enabled, failed_attempts, lock_until, created_at
+           ) VALUES (?, ?, 1, 1, 0, NULL, ?)`,
         )
-        .bind(name, now + idx),
+        .bind(classId, name, now + idx),
     );
 
     const results = await db.batch(statements);
     const created = uniqueNewNames.map((name, idx) => ({
       id: String(results[idx]?.meta?.last_row_id ?? idx + 1),
+      classId: String(classId),
       name,
     }));
 
@@ -1407,8 +1899,23 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '无效的学生 ID' }, 400);
     }
 
+    const studentRow = await db
+      .prepare('SELECT id, class_id FROM students WHERE id = ?')
+      .bind(studentId)
+      .first<{ id: number; class_id: number | null }>();
+    if (!studentRow) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+
     if (method === 'PATCH') {
-      const body = await readJsonBody<{ name?: unknown }>(request);
+      const body = await readJsonBody<{ classId?: unknown; name?: unknown }>(request);
+      if (body?.classId !== undefined && body?.classId !== null && body?.classId !== '') {
+        const reqClassId = parseFlexiblePositiveIntId(body.classId);
+        if (reqClassId === null || Number(studentRow.class_id ?? 1) !== reqClassId) {
+          return jsonResponse({ error: '学生不属于当前班级' }, 404);
+        }
+      }
+
       const name =
         typeof body?.name === 'string'
           ? body.name.trim().slice(0, STUDENT_NAME_MAX_LENGTH)
@@ -1417,9 +1924,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return jsonResponse({ error: '学生姓名不能为空' }, 400);
       }
 
+      const studentClassId = Number(studentRow.class_id ?? 1);
       const duplicate = await db
-        .prepare('SELECT id FROM students WHERE TRIM(name) = ? AND id != ?')
-        .bind(name, studentId)
+        .prepare('SELECT id FROM students WHERE class_id = ? AND TRIM(name) = ? AND id != ?')
+        .bind(studentClassId, name, studentId)
         .first<{ id: number }>();
 
       if (duplicate) {
@@ -1434,6 +1942,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     if (method === 'DELETE') {
+      const rawClassId = url.searchParams.get('classId');
+      if (rawClassId) {
+        const reqClassId = parseFlexiblePositiveIntId(rawClassId);
+        if (reqClassId === null || Number(studentRow.class_id ?? 1) !== reqClassId) {
+          return jsonResponse({ error: '学生不属于当前班级' }, 404);
+        }
+      }
       await db.batch([
         db.prepare('DELETE FROM scores WHERE student_id = ?').bind(studentId),
         db.prepare('DELETE FROM students WHERE id = ?').bind(studentId),
@@ -1442,9 +1957,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
-  // POST /api/quizzes
+  // POST /api/quizzes (scoped strictly by classId)
   if (path === '/api/quizzes' && method === 'POST') {
     const body = await readJsonBody<{
+      classId?: unknown;
       title?: unknown;
       date?: unknown;
       maxScore?: unknown;
@@ -1452,17 +1968,34 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }>(request);
     if (!body) return jsonResponse({ error: '请求体无效' }, 400);
 
+    const resolved = await resolveTargetClass(db, body.classId);
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
     const parsed = sanitizeQuizPayload(body);
     if ('error' in parsed) {
       return jsonResponse({ error: parsed.error }, 400);
     }
 
+    const classStudentsRes = await db
+      .prepare('SELECT id FROM students WHERE class_id = ?')
+      .bind(classId)
+      .all<{ id: number }>();
+    const classStudentIds = new Set((classStudentsRes.results ?? []).map((s) => Number(s.id)));
+    for (const sidStr of Object.keys(parsed.scores)) {
+      if (!classStudentIds.has(Number(sidStr))) {
+        return jsonResponse({ error: '包含不属于当前班级的学生成绩' }, 400);
+      }
+    }
+
     const now = Date.now();
     const insertRes = await db
       .prepare(
-        'INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)',
+        'INSERT INTO quizzes (class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)',
       )
-      .bind(parsed.title, parsed.date, parsed.maxScore, now)
+      .bind(classId, parsed.title, parsed.date, parsed.maxScore, now)
       .run();
 
     const quizId = Number(insertRes.meta?.last_row_id ?? 0);
@@ -1484,10 +2017,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       await db.batch(scoreStatements);
     }
 
-    return jsonResponse({ ok: true, id: String(quizId) }, 201);
+    return jsonResponse({ ok: true, id: String(quizId), classId: String(classId) }, 201);
   }
 
-  // PATCH /api/quizzes/:id/score (NULL represents absent)
+  // PATCH /api/quizzes/:id/score (NULL represents absent; enforces same-class student & quiz)
   const scoreMatch = path.match(/^\/api\/quizzes\/(\d{1,18})\/score$/);
   if (scoreMatch && method === 'PATCH') {
     const quizId = parsePositiveIntId(scoreMatch[1]);
@@ -1495,7 +2028,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '无效的小测 ID' }, 400);
     }
 
-    const body = await readJsonBody<{ studentId?: unknown; score?: unknown }>(request);
+    const body = await readJsonBody<{ classId?: unknown; studentId?: unknown; score?: unknown }>(request);
     const studentId =
       typeof body?.studentId === 'string'
         ? parsePositiveIntId(body.studentId.trim())
@@ -1504,13 +2037,31 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '无效的学生 ID' }, 400);
     }
 
-    const quizRow = await db
-      .prepare('SELECT max_score FROM quizzes WHERE id = ?')
-      .bind(quizId)
-      .first<{ max_score: number }>();
+    const [quizRow, studentRow] = await Promise.all([
+      db
+        .prepare('SELECT id, class_id, max_score FROM quizzes WHERE id = ?')
+        .bind(quizId)
+        .first<{ id: number; class_id: number | null; max_score: number }>(),
+      db
+        .prepare('SELECT id, class_id FROM students WHERE id = ?')
+        .bind(studentId)
+        .first<{ id: number; class_id: number | null }>(),
+    ]);
 
     if (!quizRow) {
       return jsonResponse({ error: '小测不存在' }, 404);
+    }
+    if (!studentRow) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+    if (Number(quizRow.class_id ?? 1) !== Number(studentRow.class_id ?? 1)) {
+      return jsonResponse({ error: '学生与小测不属于同一班级' }, 400);
+    }
+    if (body?.classId !== undefined && body?.classId !== null && body?.classId !== '') {
+      const reqClassId = parseFlexiblePositiveIntId(body.classId);
+      if (reqClassId === null || Number(quizRow.class_id ?? 1) !== reqClassId) {
+        return jsonResponse({ error: '小测不属于当前班级' }, 404);
+      }
     }
 
     const now = Date.now();
@@ -1547,7 +2098,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true });
   }
 
-  // PATCH /api/quizzes/:id/cell-color (NULL clears color while keeping score intact)
+  // PATCH /api/quizzes/:id/cell-color (NULL clears color while keeping score intact; enforces same-class)
   const cellColorMatch = path.match(/^\/api\/quizzes\/(\d{1,18})\/cell-color$/);
   if (cellColorMatch && method === 'PATCH') {
     const quizId = parsePositiveIntId(cellColorMatch[1]);
@@ -1555,7 +2106,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '无效的小测 ID' }, 400);
     }
 
-    const body = await readJsonBody<{ studentId?: unknown; color?: unknown }>(request);
+    const body = await readJsonBody<{ classId?: unknown; studentId?: unknown; color?: unknown }>(request);
     const studentId =
       typeof body?.studentId === 'string'
         ? parsePositiveIntId(body.studentId.trim())
@@ -1565,14 +2116,29 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const [quizRow, studentRow] = await Promise.all([
-      db.prepare('SELECT id FROM quizzes WHERE id = ?').bind(quizId).first<{ id: number }>(),
-      db.prepare('SELECT id FROM students WHERE id = ?').bind(studentId).first<{ id: number }>(),
+      db
+        .prepare('SELECT id, class_id FROM quizzes WHERE id = ?')
+        .bind(quizId)
+        .first<{ id: number; class_id: number | null }>(),
+      db
+        .prepare('SELECT id, class_id FROM students WHERE id = ?')
+        .bind(studentId)
+        .first<{ id: number; class_id: number | null }>(),
     ]);
     if (!quizRow) {
       return jsonResponse({ error: '小测不存在' }, 404);
     }
     if (!studentRow) {
       return jsonResponse({ error: '学生不存在' }, 404);
+    }
+    if (Number(quizRow.class_id ?? 1) !== Number(studentRow.class_id ?? 1)) {
+      return jsonResponse({ error: '学生与小测不属于同一班级' }, 400);
+    }
+    if (body?.classId !== undefined && body?.classId !== null && body?.classId !== '') {
+      const reqClassId = parseFlexiblePositiveIntId(body.classId);
+      if (reqClassId === null || Number(quizRow.class_id ?? 1) !== reqClassId) {
+        return jsonResponse({ error: '小测不属于当前班级' }, 404);
+      }
     }
 
     let nextColor: string | null = null;
@@ -1631,8 +2197,17 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return jsonResponse({ error: '无效的小测 ID' }, 400);
     }
 
+    const quizRow = await db
+      .prepare('SELECT id, class_id FROM quizzes WHERE id = ?')
+      .bind(quizId)
+      .first<{ id: number; class_id: number | null }>();
+    if (!quizRow) {
+      return jsonResponse({ error: '小测不存在' }, 404);
+    }
+
     if (method === 'PUT') {
       const body = await readJsonBody<{
+        classId?: unknown;
         title?: unknown;
         date?: unknown;
         maxScore?: unknown;
@@ -1640,9 +2215,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }>(request);
       if (!body) return jsonResponse({ error: '请求体无效' }, 400);
 
+      if (body.classId !== undefined && body.classId !== null && body.classId !== '') {
+        const reqClassId = parseFlexiblePositiveIntId(body.classId);
+        if (reqClassId === null || Number(quizRow.class_id ?? 1) !== reqClassId) {
+          return jsonResponse({ error: '小测不属于当前班级' }, 404);
+        }
+      }
+
       const parsed = sanitizeQuizPayload(body);
       if ('error' in parsed) {
         return jsonResponse({ error: parsed.error }, 400);
+      }
+
+      const quizClassId = Number(quizRow.class_id ?? 1);
+      const classStudentsRes = await db
+        .prepare('SELECT id FROM students WHERE class_id = ?')
+        .bind(quizClassId)
+        .all<{ id: number }>();
+      const classStudentIds = new Set((classStudentsRes.results ?? []).map((s) => Number(s.id)));
+      for (const sidStr of Object.keys(parsed.scores)) {
+        if (!classStudentIds.has(Number(sidStr))) {
+          return jsonResponse({ error: '包含不属于当前班级的学生成绩' }, 400);
+        }
       }
 
       const existingColorsRes = await db
@@ -1688,6 +2282,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     if (method === 'DELETE') {
+      const rawClassId = url.searchParams.get('classId');
+      if (rawClassId) {
+        const reqClassId = parseFlexiblePositiveIntId(rawClassId);
+        if (reqClassId === null || Number(quizRow.class_id ?? 1) !== reqClassId) {
+          return jsonResponse({ error: '小测不属于当前班级' }, 404);
+        }
+      }
       await db.batch([
         db.prepare('DELETE FROM scores WHERE quiz_id = ?').bind(quizId),
         db.prepare('DELETE FROM quizzes WHERE id = ?').bind(quizId),
@@ -1696,7 +2297,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
-  // POST /api/ai/propose-edits (STRICTLY READ-ONLY — never writes to D1)
+  // POST /api/ai/propose-edits (STRICTLY READ-ONLY & CLASS-ISOLATED — never reads or writes other classes)
   if (path === '/api/ai/propose-edits' && method === 'POST') {
     const apiKey = env.OPENROUTER_API_KEY?.trim() ?? '';
     if (!apiKey) {
@@ -1707,6 +2308,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const body = await readJsonBody<{
+      classId?: unknown;
       prompt?: unknown;
       images?: unknown;
       thinkingLevel?: unknown;
@@ -1715,6 +2317,12 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (!body) {
       return jsonResponse({ error: '请求体无效' }, 400);
     }
+
+    const resolved = await resolveTargetClass(db, body.classId);
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId, targetClass } = resolved;
 
     const prompt =
       typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
@@ -1733,15 +2341,26 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const [studentsRes, quizzesRes, scoresRes] = await Promise.all([
       db
-        .prepare('SELECT id, name FROM students ORDER BY COALESCE(created_at, 0) ASC, id ASC')
+        .prepare(
+          'SELECT id, name FROM students WHERE class_id = ? ORDER BY COALESCE(created_at, 0) ASC, id ASC',
+        )
+        .bind(classId)
         .all<{ id: number; name: string }>(),
       db
         .prepare(
-          'SELECT id, title, quiz_date, max_score FROM quizzes ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC',
+          'SELECT id, title, quiz_date, max_score FROM quizzes WHERE class_id = ? ORDER BY quiz_date ASC, COALESCE(created_at, 0) ASC, id ASC',
         )
+        .bind(classId)
         .all<{ id: number; title: string; quiz_date: string; max_score: number }>(),
       db
-        .prepare('SELECT student_id, quiz_id, score FROM scores')
+        .prepare(
+          `SELECT sc.student_id, sc.quiz_id, sc.score
+           FROM scores sc
+           INNER JOIN quizzes q ON q.id = sc.quiz_id
+           INNER JOIN students st ON st.id = sc.student_id
+           WHERE q.class_id = ? AND st.class_id = ?`,
+        )
+        .bind(classId, classId)
         .all<{ student_id: number; quiz_id: number; score: number | null }>(),
     ]);
 
@@ -1755,13 +2374,6 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       quizDate: r.quiz_date,
       maxScore: Number(r.max_score),
     }));
-    const scoresList = (scoresRes.results ?? [])
-      .filter((r) => r.score !== null && r.score !== undefined && Number.isFinite(Number(r.score)))
-      .map((r) => ({
-        studentId: Number(r.student_id),
-        quizId: Number(r.quiz_id),
-        score: Number(r.score),
-      }));
 
     const studentById = new Map<string, string>();
     const studentIdByName = new Map<string, string>();
@@ -1779,6 +2391,21 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       });
     }
 
+    const scoresList = (scoresRes.results ?? [])
+      .filter(
+        (r) =>
+          r.score !== null &&
+          r.score !== undefined &&
+          Number.isFinite(Number(r.score)) &&
+          studentById.has(String(r.student_id)) &&
+          quizById.has(String(r.quiz_id)),
+      )
+      .map((r) => ({
+        studentId: Number(r.student_id),
+        quizId: Number(r.quiz_id),
+        score: Number(r.score),
+      }));
+
     const scoreLookup = new Map<string, number>();
     for (const sc of scoresList) {
       scoreLookup.set(`${sc.studentId}:${sc.quizId}`, sc.score);
@@ -1789,6 +2416,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       '你是「小测成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
       '最终输出必须是合法的 JSON 对象（不要用 Markdown 代码块包裹，不要在 JSON 前后输出额外说明文字），格式为：{"summary": "...", "actions": [...]}。',
       '严禁返回任何 SQL 语句或解释性代码。',
+      '班级隔离规则：你当前仅能读取并操作「当前所在班级」内的学生、测验与成绩数据，无法访问或修改其他任何班级的数据。',
       '你只能使用以下 8 种受控 action.type：',
       '1. add_student: {"type":"add_student","name":"学生姓名"}（去除首尾空格，若已存在于 students 则不要重复添加）。',
       '2. rename_student: {"type":"rename_student","studentId":"ID","oldName":"原姓名","newName":"新姓名"}。',
@@ -1809,8 +2437,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const contextPayloadText = [
       `今天日期：${todayStr}`,
-      '当前数据库快照（只读上下文）：',
+      `当前所在班级：${targetClass.name}`,
+      '当前数据库快照（只读上下文，仅包含当前班级数据）：',
       JSON.stringify({
+        className: targetClass.name,
         students: studentsList,
         quizzes: quizzesList,
         scores: scoresList,
@@ -2188,12 +2818,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
   }
 
-  // POST /api/ai/apply-edits (Strict server-side validation + atomic D1 batch write)
+  // POST /api/ai/apply-edits (Strict server-side validation, class isolation + atomic D1 batch write)
   if (path === '/api/ai/apply-edits' && method === 'POST') {
-    const body = await readJsonBody<{ actions?: unknown }>(request);
+    const body = await readJsonBody<{ classId?: unknown; actions?: unknown }>(request);
     if (!body || !Array.isArray(body.actions)) {
       return jsonResponse({ error: '变更清单格式无效' }, 400);
     }
+    const resolved = await resolveTargetClass(db, body.classId);
+    if (!resolved.ok) {
+      return jsonResponse({ error: resolved.error }, resolved.status);
+    }
+    const { classId } = resolved;
+
     if (body.actions.length === 0) {
       return jsonResponse({ error: '没有需要写入的变更' }, 400);
     }
@@ -2202,13 +2838,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const [studentsRes, quizzesRes] = await Promise.all([
-      db.prepare('SELECT id, name FROM students').all<{ id: number; name: string }>(),
-      db.prepare('SELECT id, title, quiz_date, max_score FROM quizzes').all<{
-        id: number;
-        title: string;
-        quiz_date: string;
-        max_score: number;
-      }>(),
+      db
+        .prepare('SELECT id, name FROM students WHERE class_id = ?')
+        .bind(classId)
+        .all<{ id: number; name: string }>(),
+      db
+        .prepare('SELECT id, title, quiz_date, max_score FROM quizzes WHERE class_id = ?')
+        .bind(classId)
+        .all<{
+          id: number;
+          title: string;
+          quiz_date: string;
+          max_score: number;
+        }>(),
     ]);
 
     const existingStudentsById = new Map<number, string>();
@@ -2503,8 +3145,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     for (let i = 0; i < addStudents.length; i++) {
       const st = addStudents[i];
       const res = await db
-        .prepare('INSERT INTO students (name, parent_enabled, code_version, failed_attempts, created_at) VALUES (?, 1, 1, 0, ?)')
-        .bind(st.name, now + i)
+        .prepare(
+          'INSERT INTO students (class_id, name, parent_enabled, code_version, failed_attempts, created_at) VALUES (?, ?, 1, 1, 0, ?)',
+        )
+        .bind(classId, st.name, now + i)
         .run();
       const newId = Number(res.meta?.last_row_id ?? 0);
       if (!Number.isSafeInteger(newId) || newId <= 0) {
@@ -2516,8 +3160,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     for (let i = 0; i < createQuizzes.length; i++) {
       const qz = createQuizzes[i];
       const res = await db
-        .prepare('INSERT INTO quizzes (title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?)')
-        .bind(qz.title, qz.quizDate, qz.maxScore, now + i)
+        .prepare(
+          'INSERT INTO quizzes (class_id, title, quiz_date, max_score, created_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .bind(classId, qz.title, qz.quizDate, qz.maxScore, now + i)
         .run();
       const newId = Number(res.meta?.last_row_id ?? 0);
       if (!Number.isSafeInteger(newId) || newId <= 0) {
