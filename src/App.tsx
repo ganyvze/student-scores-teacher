@@ -1183,7 +1183,7 @@ function GradebookApp() {
                   : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              成绩录入
+              录入小测成绩
             </button>
             <button
               type="button"
@@ -1258,7 +1258,7 @@ function GradebookApp() {
                 : 'border-transparent text-[var(--text-muted)]'
             }`}
           >
-            成绩录入
+            录入小测成绩
           </button>
           <button
             type="button"

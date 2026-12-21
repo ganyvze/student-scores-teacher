@@ -349,7 +349,8 @@ button:not(:disabled):active {
 .table-scrollbar {
   scrollbar-width: auto;
   -ms-overflow-style: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
 }
 
 @supports not selector(::-webkit-scrollbar) {

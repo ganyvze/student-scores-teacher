@@ -250,7 +250,7 @@ export function AnalyticsView({
             暂无学生数据可供分析
           </h2>
           <p className="text-sm text-[var(--text-muted)] mt-2 leading-relaxed">
-            请先在「成绩录入」中添加学生并录入小测成绩。
+            请先在「录入小测成绩」中添加学生并录入小测成绩。
           </p>
           <div className="mt-6 flex items-center justify-center">
             <button
@@ -636,7 +636,7 @@ export function AnalyticsView({
               onClick={onGoToGradebook}
               className="mt-3 text-xs font-medium text-[var(--accent-text)] hover:underline"
             >
-              前往成绩录入
+              前往录入小测成绩
             </button>
           </div>
         ) : (
