@@ -41,6 +41,7 @@ interface ScoreRecord {
   student_id: number;
   quiz_id: number;
   score: number | null;
+  cell_color?: string | null;
   updated_at: number | null;
 }
 
@@ -67,12 +68,14 @@ interface MemoryTables {
 
 function createMockD1(options?: {
   legacyStudentColumns?: string[];
+  legacyScoreColumns?: string[];
   initialStudents?: StudentRecord[];
 }): {
   db: D1Database;
   schemaStatements: string[];
   alterStatements: string[];
   studentColumns: Set<string>;
+  scoreColumns: Set<string>;
   tables: MemoryTables;
 } {
   const schemaStatements: string[] = [];
@@ -90,6 +93,16 @@ function createMockD1(options?: {
       'failed_attempts',
       'lock_until',
       'created_at',
+    ],
+  );
+  const scoreColumns = new Set<string>(
+    options?.legacyScoreColumns ?? [
+      'id',
+      'student_id',
+      'quiz_id',
+      'score',
+      'cell_color',
+      'updated_at',
     ],
   );
   const tables: MemoryTables = {
@@ -120,10 +133,24 @@ function createMockD1(options?: {
         };
       }
 
+      if (normalized === 'PRAGMA table_info(scores)') {
+        return {
+          success: true,
+          results: Array.from(scoreColumns).map((name) => ({ name })),
+        };
+      }
+
       const alterMatch = normalized.match(/^ALTER TABLE students ADD COLUMN (\w+) /);
       if (alterMatch) {
         alterStatements.push(normalized);
         studentColumns.add(alterMatch[1]);
+        return { success: true, results: [] };
+      }
+
+      const alterScoreMatch = normalized.match(/^ALTER TABLE scores ADD COLUMN (\w+) /);
+      if (alterScoreMatch) {
+        alterStatements.push(normalized);
+        scoreColumns.add(alterScoreMatch[1]);
         return { success: true, results: [] };
       }
 
@@ -426,6 +453,16 @@ function createMockD1(options?: {
         };
       }
 
+      if (normalized === 'SELECT id FROM quizzes WHERE id = ?') {
+        const quiz = tables.quizzes.find((q) => q.id === Number(params[0]));
+        return { success: true, results: quiz ? [{ id: quiz.id }] : [] };
+      }
+
+      if (normalized === 'SELECT id FROM students WHERE id = ?') {
+        const student = tables.students.find((s) => s.id === Number(params[0]));
+        return { success: true, results: student ? [{ id: student.id }] : [] };
+      }
+
       if (normalized === 'SELECT max_score FROM quizzes WHERE id = ?') {
         const quiz = tables.quizzes.find((q) => q.id === Number(params[0]));
         return { success: true, results: quiz ? [{ max_score: quiz.max_score }] : [] };
@@ -468,10 +505,105 @@ function createMockD1(options?: {
 
       // scores
       if (
+        normalized === 'SELECT id, student_id, quiz_id, score, cell_color, updated_at FROM scores' ||
         normalized === 'SELECT id, student_id, quiz_id, score, updated_at FROM scores' ||
         normalized === 'SELECT student_id, quiz_id, score FROM scores'
       ) {
-        return { success: true, results: tables.scores.map((s) => ({ ...s })) };
+        return {
+          success: true,
+          results: tables.scores.map((s) => ({ cell_color: null, ...s })),
+        };
+      }
+
+      if (normalized === 'SELECT student_id, cell_color FROM scores WHERE quiz_id = ? AND cell_color IS NOT NULL') {
+        const quizId = Number(params[0]);
+        return {
+          success: true,
+          results: tables.scores
+            .filter((s) => s.quiz_id === quizId && s.cell_color !== null && s.cell_color !== undefined)
+            .map((s) => ({ student_id: s.student_id, cell_color: s.cell_color ?? null })),
+        };
+      }
+
+      if (normalized === 'SELECT id, score FROM scores WHERE student_id = ? AND quiz_id = ?') {
+        const [studentId, quizId] = params as [number, number];
+        const found = tables.scores.find(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
+        );
+        return {
+          success: true,
+          results: found ? [{ id: found.id, score: found.score }] : [],
+        };
+      }
+
+      if (normalized.startsWith('INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at) VALUES (?, ?, NULL, ?, ?)')) {
+        const [studentId, quizId, cellColor, updatedAt] = params as [number, number, string | null, number];
+        const idx = tables.scores.findIndex(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
+        );
+        if (idx >= 0) {
+          tables.scores[idx] = {
+            ...tables.scores[idx],
+            cell_color: cellColor,
+            updated_at: updatedAt,
+          };
+        } else {
+          tables.scores.push({
+            id: nextScoreId++,
+            student_id: Number(studentId),
+            quiz_id: Number(quizId),
+            score: null,
+            cell_color: cellColor,
+            updated_at: updatedAt,
+          });
+        }
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at) VALUES (?, ?, ?, ?, ?)') {
+        const [studentId, quizId, score, cellColor, updatedAt] = params as [
+          number,
+          number,
+          number | null,
+          string | null,
+          number,
+        ];
+        const idx = tables.scores.findIndex(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
+        );
+        if (idx >= 0) {
+          tables.scores[idx] = {
+            ...tables.scores[idx],
+            score,
+            cell_color: cellColor,
+            updated_at: updatedAt,
+          };
+        } else {
+          tables.scores.push({
+            id: nextScoreId++,
+            student_id: Number(studentId),
+            quiz_id: Number(quizId),
+            score,
+            cell_color: cellColor,
+            updated_at: updatedAt,
+          });
+        }
+        return { success: true, results: [] };
+      }
+
+      if (normalized === 'UPDATE scores SET cell_color = NULL, updated_at = ? WHERE student_id = ? AND quiz_id = ?') {
+        const [updatedAt, studentId, quizId] = params as [number, number, number];
+        const idx = tables.scores.findIndex(
+          (s) => s.student_id === Number(studentId) && s.quiz_id === Number(quizId),
+        );
+        if (idx >= 0) {
+          tables.scores[idx] = {
+            ...tables.scores[idx],
+            cell_color: null,
+            updated_at: updatedAt,
+          };
+        }
+        return { success: true, results: [] };
       }
 
       if (normalized.startsWith('INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, NULL, ?)')) {
@@ -487,6 +619,7 @@ function createMockD1(options?: {
             student_id: Number(studentId),
             quiz_id: Number(quizId),
             score: null,
+            cell_color: null,
             updated_at: updatedAt,
           });
         }
@@ -506,6 +639,7 @@ function createMockD1(options?: {
             student_id: Number(studentId),
             quiz_id: Number(quizId),
             score,
+            cell_color: null,
             updated_at: updatedAt,
           });
         }
@@ -560,7 +694,7 @@ function createMockD1(options?: {
     },
   };
 
-  return { db, schemaStatements, alterStatements, studentColumns, tables };
+  return { db, schemaStatements, alterStatements, studentColumns, scoreColumns, tables };
 }
 
 test('HMAC-SHA256 permanent token verification validates signature and supports finite exp compatibility', async () => {
@@ -1708,5 +1842,172 @@ test('AI mode forwards sanitized multi-turn history between system prompt and la
   );
   assert.equal(tables.students.length, 1);
 });
+
+test('Score cell colors persist, survive score/quiz updates and snapshot restore, and auto-migrate legacy scores table', async () => {
+  const { db, alterStatements, scoreColumns, tables } = createMockD1({
+    legacyScoreColumns: ['id', 'student_id', 'quiz_id', 'score', 'updated_at'],
+    initialStudents: [
+      {
+        id: 1,
+        name: '林思雨',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1000,
+      },
+      {
+        id: 2,
+        name: '张子涵',
+        parent_code_hash: null,
+        parent_code_salt: null,
+        qr_token_hash: null,
+        qr_token_enc: null,
+        code_version: 1,
+        parent_enabled: 1,
+        failed_attempts: 0,
+        lock_until: null,
+        created_at: 1001,
+      },
+    ],
+  });
+  tables.quizzes.push({
+    id: 10,
+    title: '第1次测验',
+    quiz_date: '2026-10-01',
+    max_score: 100,
+    created_at: 2000,
+  });
+  tables.scores.push({ id: 1, student_id: 1, quiz_id: 10, score: 88, updated_at: 2000 });
+
+  const env: Env = { DB: db, ACCESS_PASSWORD: 'teacher-password-2026' };
+  const token = await createSessionToken(env);
+  const teacherCookie = { Cookie: `jianji_session=${encodeURIComponent(token)}` };
+
+  // 1. Invalid color is rejected with 400 and triggers scores auto-migration
+  const badColorRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/cell-color', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '1', color: 'not-a-color' }),
+    }),
+    env,
+  });
+  assert.equal(badColorRes.status, 400);
+  assert.equal(scoreColumns.has('cell_color'), true);
+  assert.ok(alterStatements.includes('ALTER TABLE scores ADD COLUMN cell_color TEXT'));
+
+  // 2. Set preset color on scored cell and custom hex color on absent cell
+  const setScoredRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/cell-color', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '1', color: 'rose' }),
+    }),
+    env,
+  });
+  assert.equal(setScoredRes.status, 200);
+
+  const setAbsentRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/cell-color', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '2', color: '#14B8A6' }),
+    }),
+    env,
+  });
+  assert.equal(setAbsentRes.status, 200);
+
+  // 3. Updating score preserves cell_color
+  const updateScoreRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/score', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '1', score: 95 }),
+    }),
+    env,
+  });
+  assert.equal(updateScoreRes.status, 200);
+
+  // 4. PUT /api/quizzes/:id preserves cell_color for both scored and absent cells
+  const putQuizRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10', {
+      method: 'PUT',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '第1次测验（修订）',
+        date: '2026-10-02',
+        maxScore: 100,
+        scores: { '1': 95 },
+      }),
+    }),
+    env,
+  });
+  assert.equal(putQuizRes.status, 200);
+
+  const gbRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/gradebook', {
+      headers: teacherCookie,
+    }),
+    env,
+  });
+  assert.equal(gbRes.status, 200);
+  const gbJson = (await gbRes.json()) as {
+    students: Array<Record<string, unknown>>;
+    quizzes: Array<{
+      id: string;
+      scores: Record<string, number>;
+      cellColors?: Record<string, string>;
+    }>;
+  };
+  assert.equal(gbJson.quizzes[0].scores['1'], 95);
+  assert.equal(gbJson.quizzes[0].scores['2'], undefined);
+  assert.deepEqual(gbJson.quizzes[0].cellColors, {
+    '1': 'rose',
+    '2': '#14b8a6',
+  });
+
+  // 5. Clear colors and verify snapshot restore restores colors cleanly
+  const clearScoredRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/cell-color', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '1', color: null }),
+    }),
+    env,
+  });
+  assert.equal(clearScoredRes.status, 200);
+  assert.equal(tables.scores.find((s) => s.student_id === 1)?.score, 95);
+  assert.equal(tables.scores.find((s) => s.student_id === 1)?.cell_color, null);
+
+  const clearAbsentRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/quizzes/10/cell-color', {
+      method: 'PATCH',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '2', color: null }),
+    }),
+    env,
+  });
+  assert.equal(clearAbsentRes.status, 200);
+  assert.equal(tables.scores.find((s) => s.student_id === 2), undefined);
+
+  const restoreRes = await onRequest({
+    request: new Request('https://example.pages.dev/api/gradebook/restore', {
+      method: 'POST',
+      headers: { ...teacherCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify(gbJson),
+    }),
+    env,
+  });
+  assert.equal(restoreRes.status, 200);
+  assert.equal(tables.scores.find((s) => s.student_id === 1)?.cell_color, 'rose');
+  assert.equal(tables.scores.find((s) => s.student_id === 2)?.cell_color, '#14b8a6');
+  assert.equal(tables.scores.find((s) => s.student_id === 2)?.score, null);
+});
+
 
 

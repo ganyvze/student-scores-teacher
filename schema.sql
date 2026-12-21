@@ -1,6 +1,6 @@
--- 简记成绩（教师端）与家长端共享 Cloudflare D1 数据库结构
+-- 小测成绩（教师端）与家长端共享 Cloudflare D1 数据库结构
 -- 后端接口在初始化时会自动执行 CREATE TABLE IF NOT EXISTS，
--- 并通过 PRAGMA table_info(students) 自动 ALTER TABLE 补充缺失字段。
+-- 并通过 PRAGMA table_info(students) / PRAGMA table_info(scores) 自动 ALTER TABLE 补充缺失字段。
 -- 约定：所有 lock_until、created_at、updated_at 统一使用 Unix 毫秒时间戳（Date.now()）。
 
 CREATE TABLE IF NOT EXISTS students (
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS scores (
   student_id INTEGER NOT NULL,
   quiz_id INTEGER NOT NULL,
   score REAL,
+  cell_color TEXT,
   updated_at INTEGER,
   UNIQUE(student_id, quiz_id)
 );

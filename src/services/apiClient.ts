@@ -180,6 +180,17 @@ export async function updateQuizCellScoreApi(
   });
 }
 
+export async function updateQuizCellColorApi(
+  quizId: string,
+  studentId: string,
+  color: string | null,
+): Promise<void> {
+  await apiRequest(`/api/quizzes/${encodeURIComponent(quizId)}/cell-color`, {
+    method: 'PATCH',
+    body: JSON.stringify({ studentId, color }),
+  });
+}
+
 export async function deleteQuizApi(quizId: string): Promise<void> {
   await apiRequest(`/api/quizzes/${encodeURIComponent(quizId)}`, {
     method: 'DELETE',

@@ -433,7 +433,6 @@ export function StudentManagerModal({
                       if (feedback?.type === 'error') setFeedback(null);
                     }}
                     maxLength={STUDENT_NAME_MAX_LENGTH}
-                    placeholder="输入学生姓名，按回车添加"
                     className="flex-1 h-10 px-3 text-sm bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)] placeholder:text-[var(--text-faint)]"
                   />
                   <button

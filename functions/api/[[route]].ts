@@ -69,6 +69,7 @@ interface ScoreRow {
   student_id: number;
   quiz_id: number;
   score: number | null;
+  cell_color: string | null;
   updated_at: number | null;
 }
 
@@ -109,6 +110,25 @@ const REQUIRED_STUDENT_COLUMNS: Array<{ name: string; definition: string }> = [
   { name: 'lock_until', definition: 'INTEGER' },
   { name: 'created_at', definition: 'INTEGER' },
 ];
+
+const CELL_COLOR_PRESET_IDS = new Set([
+  'rose',
+  'amber',
+  'emerald',
+  'sky',
+  'violet',
+  'slate',
+]);
+const CELL_COLOR_HEX_REGEX = /^#[0-9a-f]{6}$/;
+
+function normalizeCellColor(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (CELL_COLOR_PRESET_IDS.has(trimmed)) return trimmed;
+  if (CELL_COLOR_HEX_REGEX.test(trimmed)) return trimmed;
+  return null;
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -498,6 +518,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         student_id INTEGER NOT NULL,
         quiz_id INTEGER NOT NULL,
         score REAL,
+        cell_color TEXT,
         updated_at INTEGER,
         UNIQUE(student_id, quiz_id)
       )`,
@@ -531,6 +552,15 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         .prepare(`ALTER TABLE students ADD COLUMN ${col.name} ${col.definition}`)
         .run();
     }
+  }
+
+  // Auto-migrate legacy scores tables by checking PRAGMA table_info(scores)
+  const scoresPragmaRes = await db
+    .prepare('PRAGMA table_info(scores)')
+    .all<{ name: string }>();
+  const existingScoreColumns = new Set((scoresPragmaRes.results ?? []).map((col) => col.name));
+  if (!existingScoreColumns.has('cell_color')) {
+    await db.prepare('ALTER TABLE scores ADD COLUMN cell_color TEXT').run();
   }
 }
 
@@ -761,23 +791,37 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         )
         .all<QuizRow>(),
       db
-        .prepare('SELECT id, student_id, quiz_id, score, updated_at FROM scores')
+        .prepare('SELECT id, student_id, quiz_id, score, cell_color, updated_at FROM scores')
         .all<ScoreRow>(),
     ]);
 
     const scoreMapByQuiz = new Map<string, Record<string, number>>();
+    const colorMapByQuiz = new Map<string, Record<string, string>>();
     for (const row of scoresRes.results ?? []) {
-      if (row.score === null || row.score === undefined) continue;
-      const numeric = Number(row.score);
-      if (!Number.isFinite(numeric)) continue;
       const quizKey = String(row.quiz_id);
       const studentKey = String(row.student_id);
-      let bucket = scoreMapByQuiz.get(quizKey);
-      if (!bucket) {
-        bucket = {};
-        scoreMapByQuiz.set(quizKey, bucket);
+
+      if (row.score !== null && row.score !== undefined) {
+        const numeric = Number(row.score);
+        if (Number.isFinite(numeric)) {
+          let bucket = scoreMapByQuiz.get(quizKey);
+          if (!bucket) {
+            bucket = {};
+            scoreMapByQuiz.set(quizKey, bucket);
+          }
+          bucket[studentKey] = numeric;
+        }
       }
-      bucket[studentKey] = numeric;
+
+      const cellColor = normalizeCellColor(row.cell_color);
+      if (cellColor) {
+        let colorBucket = colorMapByQuiz.get(quizKey);
+        if (!colorBucket) {
+          colorBucket = {};
+          colorMapByQuiz.set(quizKey, colorBucket);
+        }
+        colorBucket[studentKey] = cellColor;
+      }
     }
 
     const students = (studentsRes.results ?? []).map((row) => {
@@ -804,6 +848,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const quizzes = (quizzesRes.results ?? []).map((row) => {
       const quizKey = String(row.id);
       const createdAtMs = Number(row.created_at ?? now);
+      const cellColors = colorMapByQuiz.get(quizKey);
       return {
         id: quizKey,
         ownerId: 'd1',
@@ -811,6 +856,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         date: row.quiz_date,
         maxScore: Number(row.max_score),
         scores: scoreMapByQuiz.get(quizKey) ?? {},
+        ...(cellColors ? { cellColors } : {}),
         isSample: false,
         createdAtMs,
         updatedAtMs: createdAtMs,
@@ -885,6 +931,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       date: string;
       maxScore: number;
       scores: Record<number, number>;
+      cellColors: Record<number, string>;
       createdAtMs: number;
     }> = [];
     const seenQuizIds = new Set<number>();
@@ -900,6 +947,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if ('error' in parsed) {
         return jsonResponse({ error: parsed.error }, 400);
       }
+      const cleanColors: Record<number, string> = {};
+      if (raw.cellColors && typeof raw.cellColors === 'object' && !Array.isArray(raw.cellColors)) {
+        for (const [sid, val] of Object.entries(raw.cellColors as Record<string, unknown>)) {
+          const studentId = parsePositiveIntId(sid);
+          const color = normalizeCellColor(val);
+          if (studentId !== null && color) {
+            cleanColors[studentId] = color;
+          }
+        }
+      }
       seenQuizIds.add(id);
       const createdAtMs =
         typeof raw.createdAtMs === 'number' && Number.isFinite(raw.createdAtMs)
@@ -911,6 +968,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         date: parsed.date,
         maxScore: parsed.maxScore,
         scores: parsed.scores,
+        cellColors: cleanColors,
         createdAtMs,
       });
     }
@@ -954,15 +1012,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           )
           .bind(q.id, q.title, q.date, q.maxScore, q.createdAtMs),
       );
-      for (const [sidStr, score] of Object.entries(q.scores)) {
-        const studentId = Number(sidStr);
+      const rowStudentIds = new Set<number>([
+        ...Object.keys(q.scores).map((k) => Number(k)),
+        ...Object.keys(q.cellColors).map((k) => Number(k)),
+      ]);
+      for (const studentId of rowStudentIds) {
         if (!validStudentIds.has(studentId)) continue;
+        const hasScore = Object.prototype.hasOwnProperty.call(q.scores, studentId);
+        const scoreVal = hasScore ? q.scores[studentId] : null;
+        const colorVal = q.cellColors[studentId] ?? null;
+        if (scoreVal === null && colorVal === null) continue;
         statements.push(
           db
             .prepare(
-              'INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, ?, ?)',
+              'INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at) VALUES (?, ?, ?, ?, ?)',
             )
-            .bind(studentId, q.id, score, now),
+            .bind(studentId, q.id, scoreVal, colorVal, now),
         );
       }
     }
@@ -1482,6 +1547,82 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: true });
   }
 
+  // PATCH /api/quizzes/:id/cell-color (NULL clears color while keeping score intact)
+  const cellColorMatch = path.match(/^\/api\/quizzes\/(\d{1,18})\/cell-color$/);
+  if (cellColorMatch && method === 'PATCH') {
+    const quizId = parsePositiveIntId(cellColorMatch[1]);
+    if (quizId === null) {
+      return jsonResponse({ error: '无效的小测 ID' }, 400);
+    }
+
+    const body = await readJsonBody<{ studentId?: unknown; color?: unknown }>(request);
+    const studentId =
+      typeof body?.studentId === 'string'
+        ? parsePositiveIntId(body.studentId.trim())
+        : null;
+    if (studentId === null) {
+      return jsonResponse({ error: '无效的学生 ID' }, 400);
+    }
+
+    const [quizRow, studentRow] = await Promise.all([
+      db.prepare('SELECT id FROM quizzes WHERE id = ?').bind(quizId).first<{ id: number }>(),
+      db.prepare('SELECT id FROM students WHERE id = ?').bind(studentId).first<{ id: number }>(),
+    ]);
+    if (!quizRow) {
+      return jsonResponse({ error: '小测不存在' }, 404);
+    }
+    if (!studentRow) {
+      return jsonResponse({ error: '学生不存在' }, 404);
+    }
+
+    let nextColor: string | null = null;
+    if (body?.color !== null && body?.color !== undefined && body?.color !== '') {
+      nextColor = normalizeCellColor(body.color);
+      if (!nextColor) {
+        return jsonResponse({ error: '无效的单元格颜色' }, 400);
+      }
+    }
+
+    const now = Date.now();
+    if (nextColor === null) {
+      const existingScore = await db
+        .prepare('SELECT id, score FROM scores WHERE student_id = ? AND quiz_id = ?')
+        .bind(studentId, quizId)
+        .first<{ id: number; score: number | null }>();
+      if (existingScore) {
+        if (existingScore.score === null || existingScore.score === undefined) {
+          await db
+            .prepare('DELETE FROM scores WHERE student_id = ? AND quiz_id = ?')
+            .bind(studentId, quizId)
+            .run();
+        } else {
+          await db
+            .prepare('UPDATE scores SET cell_color = NULL, updated_at = ? WHERE student_id = ? AND quiz_id = ?')
+            .bind(now, studentId, quizId)
+            .run();
+        }
+      }
+      return jsonResponse({ ok: true, quizId: String(quizId), studentId: String(studentId), color: null });
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at)
+         VALUES (?, ?, NULL, ?, ?)
+         ON CONFLICT(student_id, quiz_id)
+         DO UPDATE SET cell_color = excluded.cell_color, updated_at = excluded.updated_at`,
+      )
+      .bind(studentId, quizId, nextColor, now)
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      quizId: String(quizId),
+      studentId: String(studentId),
+      color: nextColor,
+    });
+  }
+
   // PUT or DELETE /api/quizzes/:id
   const quizMatch = path.match(/^\/api\/quizzes\/(\d{1,18})$/);
   if (quizMatch) {
@@ -1504,6 +1645,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return jsonResponse({ error: parsed.error }, 400);
       }
 
+      const existingColorsRes = await db
+        .prepare('SELECT student_id, cell_color FROM scores WHERE quiz_id = ? AND cell_color IS NOT NULL')
+        .bind(quizId)
+        .all<{ student_id: number; cell_color: string | null }>();
+      const preservedColors = new Map<number, string>();
+      for (const row of existingColorsRes.results ?? []) {
+        const cleanColor = normalizeCellColor(row.cell_color);
+        if (cleanColor) {
+          preservedColors.set(Number(row.student_id), cleanColor);
+        }
+      }
+
       const now = Date.now();
       const statements: D1PreparedStatement[] = [
         db
@@ -1512,13 +1665,21 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         db.prepare('DELETE FROM scores WHERE quiz_id = ?').bind(quizId),
       ];
 
-      for (const [sidStr, score] of Object.entries(parsed.scores)) {
+      const rowStudentIds = new Set<number>([
+        ...Object.keys(parsed.scores).map((k) => Number(k)),
+        ...preservedColors.keys(),
+      ]);
+      for (const studentId of rowStudentIds) {
+        const hasScore = Object.prototype.hasOwnProperty.call(parsed.scores, studentId);
+        const scoreVal = hasScore ? parsed.scores[studentId] : null;
+        const colorVal = preservedColors.get(studentId) ?? null;
+        if (scoreVal === null && colorVal === null) continue;
         statements.push(
           db
             .prepare(
-              'INSERT INTO scores (student_id, quiz_id, score, updated_at) VALUES (?, ?, ?, ?)',
+              'INSERT INTO scores (student_id, quiz_id, score, cell_color, updated_at) VALUES (?, ?, ?, ?, ?)',
             )
-            .bind(Number(sidStr), quizId, score, now),
+            .bind(studentId, quizId, scoreVal, colorVal, now),
         );
       }
 
@@ -1625,7 +1786,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const todayStr = new Date().toISOString().slice(0, 10);
     const systemInstructionText = [
-      '你是「简记成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
+      '你是「小测成绩」教师端的数据录入与修正助手。你的职责是根据老师提供的文字指令和/或成绩单照片、表格截图，生成一份严格结构化的数据库变更提案 JSON。',
       '最终输出必须是合法的 JSON 对象（不要用 Markdown 代码块包裹，不要在 JSON 前后输出额外说明文字），格式为：{"summary": "...", "actions": [...]}。',
       '严禁返回任何 SQL 语句或解释性代码。',
       '你只能使用以下 8 种受控 action.type：',

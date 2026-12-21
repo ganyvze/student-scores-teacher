@@ -1,4 +1,5 @@
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
@@ -6,6 +7,8 @@ import {
   Check,
   Copy,
   Download,
+  Eraser,
+  Palette,
   Pencil,
   Plus,
   Search,
@@ -15,6 +18,12 @@ import {
   X,
 } from 'lucide-react';
 import type { Quiz, Student } from '../types/gradebook';
+import {
+  CELL_COLOR_PRESETS,
+  buildFrostedCellStyle,
+  clampContextMenuPosition,
+  normalizeCellColor,
+} from '../utils/cellColors';
 import {
   calculateQuizClassAverage,
   calculateStudentAverage,
@@ -36,11 +45,13 @@ interface GradebookTableProps {
   students: Student[];
   quizzes: Quiz[];
   loading: boolean;
+  resolvedTheme: 'light' | 'dark';
   onOpenStudentManager: () => void;
   onOpenNewQuiz: () => void;
   onOpenEditQuiz: (quiz: Quiz) => void;
   onDeleteQuiz: (quizId: string) => Promise<void>;
   onUpdateCellScore: (quizId: string, studentId: string, score: number | null) => Promise<void>;
+  onUpdateCellColor: (quizId: string, studentId: string, color: string | null) => Promise<void>;
   onSelectStudentAnalytics: (studentId: string) => void;
 }
 
@@ -49,6 +60,15 @@ interface EditingCell {
   studentId: string;
   draft: string;
   error: string | null;
+}
+
+interface CellColorMenuState {
+  quizId: string;
+  studentId: string;
+  studentName: string;
+  quizTitle: string;
+  clientX: number;
+  clientY: number;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -102,11 +122,13 @@ export function GradebookTable({
   students,
   quizzes,
   loading,
+  resolvedTheme,
   onOpenStudentManager,
   onOpenNewQuiz,
   onOpenEditQuiz,
   onDeleteQuiz,
   onUpdateCellScore,
+  onUpdateCellColor,
   onSelectStudentAnalytics,
 }: GradebookTableProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -115,6 +137,9 @@ export function GradebookTable({
   const [confirmDeleteQuizId, setConfirmDeleteQuizId] = useState<string | null>(null);
   const [fullScoreQuizId, setFullScoreQuizId] = useState<string | null>(null);
   const [copiedFullScore, setCopiedFullScore] = useState(false);
+  const [colorMenu, setColorMenu] = useState<CellColorMenuState | null>(null);
+  const colorMenuRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const activeFullScoreQuiz = fullScoreQuizId
     ? quizzes.find((q) => q.id === fullScoreQuizId) ?? null
@@ -123,6 +148,14 @@ export function GradebookTable({
     ? getQuizFullScoreNames(activeFullScoreQuiz, students)
     : [];
   const activeFullScoreText = activeFullScoreNames.join('、');
+
+  const activeColorMenuQuiz = colorMenu
+    ? quizzes.find((q) => q.id === colorMenu.quizId) ?? null
+    : null;
+  const activeCellColor =
+    colorMenu && activeColorMenuQuiz
+      ? normalizeCellColor(activeColorMenuQuiz.cellColors?.[colorMenu.studentId])
+      : null;
 
   useEffect(() => {
     if (!fullScoreQuizId) return;
@@ -135,6 +168,36 @@ export function GradebookTable({
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
   }, [fullScoreQuizId]);
+
+  useEffect(() => {
+    if (!colorMenu) return;
+
+    const handlePointerDown = (e: MouseEvent) => {
+      if (colorMenuRef.current && !colorMenuRef.current.contains(e.target as Node)) {
+        setColorMenu(null);
+      }
+    };
+    const handleEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setColorMenu(null);
+      }
+    };
+    const handleDismissOnScrollOrResize = () => {
+      setColorMenu(null);
+    };
+
+    const scrollEl = scrollContainerRef.current;
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleEsc);
+    window.addEventListener('resize', handleDismissOnScrollOrResize);
+    scrollEl?.addEventListener('scroll', handleDismissOnScrollOrResize, { passive: true });
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('resize', handleDismissOnScrollOrResize);
+      scrollEl?.removeEventListener('scroll', handleDismissOnScrollOrResize);
+    };
+  }, [colorMenu]);
 
   const effectiveSortState =
     sortState?.key.kind === 'quiz' &&
@@ -182,6 +245,7 @@ export function GradebookTable({
   }
 
   function startEditCell(quiz: Quiz, student: Student) {
+    setColorMenu(null);
     const current = quiz.scores[student.id];
     setEditingCell({
       quizId: quiz.id,
@@ -232,7 +296,7 @@ export function GradebookTable({
     const link = document.createElement('a');
     const dateTag = new Date().toISOString().slice(0, 10);
     link.href = url;
-    link.setAttribute('download', `简记成绩_成绩总表_${dateTag}.csv`);
+    link.setAttribute('download', `小测成绩_成绩总表_${dateTag}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -292,7 +356,6 @@ export function GradebookTable({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="筛选学生姓名..."
             aria-label="筛选学生姓名"
             className="h-9 pl-8 pr-3 w-48 text-sm bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)] placeholder:text-[var(--text-faint)]"
           />
@@ -330,6 +393,7 @@ export function GradebookTable({
       {/* Matrix Table */}
       <div className="bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl overflow-hidden min-w-0">
         <div
+          ref={scrollContainerRef}
           className="overflow-auto max-h-[calc(100vh-220px)] min-h-[200px] table-scrollbar w-full"
           tabIndex={0}
           aria-label="成绩总表滚动区域"
@@ -472,14 +536,14 @@ export function GradebookTable({
                     type="button"
                     onClick={() => handleToggleSort({ kind: 'average' })}
                     aria-label="按历史平均分排序"
-                    className={`group/sort inline-flex items-center justify-end gap-1 ml-auto whitespace-nowrap transition-colors ${
+                    className={`group/sort inline-flex items-center justify-end gap-1.5 ml-auto whitespace-nowrap transition-colors ${
                       getColumnSortDirection({ kind: 'average' })
                         ? 'text-[var(--text-primary)] font-semibold'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <SortIndicator direction={getColumnSortDirection({ kind: 'average' })} />
                     <span>历史平均分</span>
+                    <SortIndicator direction={getColumnSortDirection({ kind: 'average' })} />
                   </button>
                 </th>
               </tr>
@@ -525,6 +589,10 @@ export function GradebookTable({
                         const isEditing =
                           editingCell?.quizId === quiz.id &&
                           editingCell?.studentId === student.id;
+                        const cellColor = quiz.cellColors?.[student.id] ?? null;
+                        const frostedStyle = buildFrostedCellStyle(cellColor, resolvedTheme);
+                        const isMenuTarget =
+                          colorMenu?.quizId === quiz.id && colorMenu?.studentId === student.id;
 
                         return (
                           <td
@@ -574,13 +642,36 @@ export function GradebookTable({
                               <button
                                 type="button"
                                 onClick={() => startEditCell(quiz, student)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setColorMenu({
+                                    quizId: quiz.id,
+                                    studentId: student.id,
+                                    studentName: student.name,
+                                    quizTitle: quiz.title,
+                                    clientX: e.clientX,
+                                    clientY: e.clientY,
+                                  });
+                                }}
+                                data-cell-color={cellColor ?? undefined}
+                                style={frostedStyle}
                                 aria-label={`${student.name} ${quiz.title} 得分 ${
                                   hasScore ? score : '缺考'
-                                }，点击修改`}
-                                className={`w-full h-8 px-2 rounded-md text-right text-sm transition-colors hover:bg-[var(--accent-soft)] ${
+                                }，点击修改，右键设置颜色`}
+                                className={`w-full h-8 px-2 rounded-md text-right text-sm transition-colors ${
+                                  frostedStyle
+                                    ? 'hover:brightness-95 dark:hover:brightness-110'
+                                    : 'hover:bg-[var(--accent-soft)]'
+                                } ${
+                                  isMenuTarget
+                                    ? 'ring-2 ring-[var(--accent)] ring-offset-1 ring-offset-[var(--bg-card)]'
+                                    : ''
+                                } ${
                                   hasScore
                                     ? 'text-[var(--text-primary)] font-medium'
-                                    : 'text-[var(--text-faint)] font-normal'
+                                    : frostedStyle
+                                      ? 'text-[var(--text-secondary)] font-medium'
+                                      : 'text-[var(--text-faint)] font-normal'
                                 }`}
                               >
                                 {hasScore ? score : '缺考'}
@@ -688,6 +779,103 @@ export function GradebookTable({
           </div>
         </div>
       )}
+      {colorMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const pos = clampContextMenuPosition(
+              colorMenu.clientX + 4,
+              colorMenu.clientY + 12,
+              208,
+              152,
+              window.innerWidth,
+              window.innerHeight,
+            );
+
+            return (
+              <div
+                ref={colorMenuRef}
+                role="dialog"
+                aria-label={`${colorMenu.studentName} ${colorMenu.quizTitle} 单元格背景颜色`}
+                data-testid="cell-color-menu"
+                style={{
+                  left: `${pos.left}px`,
+                  top: `${pos.top}px`,
+                  backgroundColor:
+                    resolvedTheme === 'dark'
+                      ? 'rgba(19, 28, 49, 0.86)'
+                      : 'rgba(255, 255, 255, 0.88)',
+                  backdropFilter: 'blur(14px) saturate(150%)',
+                  WebkitBackdropFilter: 'blur(14px) saturate(150%)',
+                }}
+                className="fixed z-50 w-52 rounded-xl border border-[var(--border-default)] shadow-xl p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)] truncate">
+                    <Palette className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                    <span className="truncate">{colorMenu.studentName}</span>
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] truncate max-w-[80px]">
+                    {colorMenu.quizTitle}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-1.5">
+                  {CELL_COLOR_PRESETS.map((preset) => {
+                    const selected = activeCellColor === preset.id;
+                    const swatch =
+                      resolvedTheme === 'dark' ? preset.swatchDark : preset.swatchLight;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-label={`设为${preset.label}`}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          const target = colorMenu;
+                          setColorMenu(null);
+                          void onUpdateCellColor(target.quizId, target.studentId, preset.id);
+                        }}
+                        className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
+                          selected
+                            ? 'scale-110 ring-2 ring-offset-2 ring-offset-[var(--bg-card)] ring-[var(--accent)]'
+                            : 'hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: swatch }}
+                      >
+                        {selected && <Check className="w-3 h-3 text-white drop-shadow-xs" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={!activeCellColor}
+                    onClick={() => {
+                      const target = colorMenu;
+                      setColorMenu(null);
+                      void onUpdateCellColor(target.quizId, target.studentId, null);
+                    }}
+                    className="inline-flex items-center gap-1.5 h-7 px-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 rounded-md transition-colors"
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    清除颜色
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorMenu(null)}
+                    className="h-7 px-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] rounded-md transition-colors"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            );
+          })(),
+          document.body,
+        )}
     </div>
   );
 }

@@ -56,6 +56,7 @@ import {
   restoreGradebookApi,
   toggleParentAccessApi,
   updateQuizApi,
+  updateQuizCellColorApi,
   updateQuizCellScoreApi,
 } from './services/apiClient';
 import {
@@ -177,7 +178,11 @@ function GradebookApp() {
   ): { students: Student[]; quizzes: Quiz[] } {
     return {
       students: currentStudents.map((s) => ({ ...s })),
-      quizzes: currentQuizzes.map((q) => ({ ...q, scores: { ...q.scores } })),
+      quizzes: currentQuizzes.map((q) => ({
+        ...q,
+        scores: { ...q.scores },
+        ...(q.cellColors ? { cellColors: { ...q.cellColors } } : {}),
+      })),
     };
   }
 
@@ -386,10 +391,19 @@ function GradebookApp() {
     }
     const nextStudents = students.filter((s) => s.id !== studentId);
     const nextQuizzes = quizzes.map((q) => {
-      if (!Object.prototype.hasOwnProperty.call(q.scores, studentId)) return q;
+      const hasScore = Object.prototype.hasOwnProperty.call(q.scores, studentId);
+      const hasColor = Boolean(
+        q.cellColors && Object.prototype.hasOwnProperty.call(q.cellColors, studentId),
+      );
+      if (!hasScore && !hasColor) return q;
       const nextScores = { ...q.scores };
       delete nextScores[studentId];
-      return { ...q, scores: nextScores };
+      let nextColors = q.cellColors ? { ...q.cellColors } : undefined;
+      if (nextColors) {
+        delete nextColors[studentId];
+        if (Object.keys(nextColors).length === 0) nextColors = undefined;
+      }
+      return { ...q, scores: nextScores, cellColors: nextColors };
     });
     commitLocalState(nextStudents, nextQuizzes);
   }
@@ -743,6 +757,34 @@ function GradebookApp() {
     commitLocalState(students, nextQuizzes);
   }
 
+  async function handleUpdateCellColor(
+    quizId: string,
+    studentId: string,
+    color: string | null,
+  ) {
+    if (storageMode === 'cloudflare') {
+      await runCloudMutation(() => updateQuizCellColorApi(quizId, studentId, color));
+      return;
+    }
+
+    const nextQuizzes = quizzes.map((q) => {
+      if (q.id !== quizId) return q;
+      const nextColors = { ...(q.cellColors ?? {}) };
+      if (color === null) {
+        delete nextColors[studentId];
+      } else {
+        nextColors[studentId] = color;
+      }
+      const hasColors = Object.keys(nextColors).length > 0;
+      return {
+        ...q,
+        cellColors: hasColors ? nextColors : undefined,
+        updatedAtMs: Date.now(),
+      };
+    });
+    commitLocalState(students, nextQuizzes);
+  }
+
   async function handleApplyAiActions(actions: AiAction[]): Promise<AiApplyResponse | null> {
     if (storageMode !== 'cloudflare') {
       throw new Error('当前为本地预览模式，无法写入数据库');
@@ -782,7 +824,7 @@ function GradebookApp() {
           {/* Zone 1: Brand Wordmark */}
           <div className="flex items-center justify-start min-w-0">
             <span className="text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
-              简记成绩
+              小测成绩
             </span>
           </div>
 
@@ -801,7 +843,7 @@ function GradebookApp() {
                   : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              成绩录入与总表
+              成绩录入
             </button>
             <button
               type="button"
@@ -875,7 +917,7 @@ function GradebookApp() {
                 : 'border-transparent text-[var(--text-muted)]'
             }`}
           >
-            成绩录入与总表
+            成绩录入
           </button>
           <button
             type="button"
@@ -913,6 +955,7 @@ function GradebookApp() {
             students={students}
             quizzes={sortedQuizzes}
             loading={storageMode === 'cloudflare' && dataLoading}
+            resolvedTheme={resolvedTheme}
             onOpenStudentManager={() => setStudentModalOpen(true)}
             onOpenNewQuiz={() => {
               setEditingQuiz(null);
@@ -924,6 +967,7 @@ function GradebookApp() {
             }}
             onDeleteQuiz={handleDeleteQuiz}
             onUpdateCellScore={handleUpdateCellScore}
+            onUpdateCellColor={handleUpdateCellColor}
             onSelectStudentAnalytics={(studentId) => {
               setSelectedStudentId(studentId);
               setActiveTab('analytics');

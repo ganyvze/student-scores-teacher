@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Lock } from 'lucide-react';
+import { ArrowRight, Lock } from 'lucide-react';
 
 interface PasswordLoginViewProps {
   passwordConfigured: boolean;
@@ -34,18 +34,14 @@ export function PasswordLoginView({
   return (
     <div className="min-h-screen bg-[var(--bg-page)] flex items-center justify-center p-4">
       <div className="w-full max-w-sm bg-[var(--bg-card)] border border-[var(--border-default)] rounded-xl p-7">
-        <div className="flex items-center gap-2.5 mb-2">
+        <div className="flex items-center gap-2.5 mb-6">
           <div className="w-8 h-8 rounded-lg bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--text-primary)]">
             <Lock className="w-4 h-4" />
           </div>
           <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">
-            简记成绩
+            教师登录
           </h1>
         </div>
-
-        <p className="text-xs text-[var(--text-muted)] mb-6 leading-relaxed">
-          请输入访问密码以进入成绩录入与分析工作台
-        </p>
 
         {!passwordConfigured ? (
           <div
@@ -75,7 +71,6 @@ export function PasswordLoginView({
                 onChange={(e) => setPassword(e.target.value)}
                 autoFocus
                 autoComplete="current-password"
-                placeholder="请输入访问密码"
                 className="w-full h-10 px-3 text-sm bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-lg focus:outline-none focus:border-[var(--accent)] placeholder:text-[var(--text-faint)]"
               />
             </div>
@@ -89,9 +84,16 @@ export function PasswordLoginView({
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-10 text-sm font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 rounded-lg transition-colors"
+              className="w-full h-10 inline-flex items-center justify-center gap-1.5 text-sm font-medium text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 rounded-lg transition-colors"
             >
-              {submitting ? '验证中...' : '进入工作台'}
+              {submitting ? (
+                '验证中...'
+              ) : (
+                <>
+                  <span>进入</span>
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
             </button>
           </form>
         )}

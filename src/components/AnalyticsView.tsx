@@ -250,7 +250,7 @@ export function AnalyticsView({
             暂无学生数据可供分析
           </h2>
           <p className="text-sm text-[var(--text-muted)] mt-2 leading-relaxed">
-            请先在「成绩录入与总表」中添加学生并录入小测成绩。
+            请先在「成绩录入」中添加学生并录入小测成绩。
           </p>
           <div className="mt-6 flex items-center justify-center">
             <button
@@ -372,7 +372,6 @@ export function AnalyticsView({
                       value={searchText}
                       onChange={(e) => setSearchText(e.target.value)}
                       autoFocus
-                      placeholder="输入学生姓名搜索..."
                       aria-label="搜索学生姓名"
                       className="w-full h-8 pl-8 pr-2.5 text-xs bg-[var(--bg-input)] text-[var(--text-primary)] border border-[var(--border-default)] rounded-md focus:outline-none focus:border-[var(--accent)] placeholder:text-[var(--text-faint)]"
                     />
@@ -637,7 +636,7 @@ export function AnalyticsView({
               onClick={onGoToGradebook}
               className="mt-3 text-xs font-medium text-[var(--accent-text)] hover:underline"
             >
-              前往成绩录入与总表
+              前往成绩录入
             </button>
           </div>
         ) : (
@@ -752,7 +751,7 @@ export function AnalyticsView({
                       className="w-3.5 h-2.5 rounded-[2px] border border-[var(--accent)] inline-block"
                       style={{ backgroundColor: 'var(--accent-soft-fill)' }}
                     />
-                    四分位箱体（Q1–Q3）
+                    四分位箱体
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-2 rotate-45 border border-[var(--accent)] bg-[var(--bg-card)] inline-block" />
@@ -778,7 +777,7 @@ export function AnalyticsView({
                       className="w-3.5 h-2.5 rounded-[2px] border border-[var(--box-neutral-stroke)] inline-block"
                       style={{ backgroundColor: 'var(--box-neutral-fill)' }}
                     />
-                    班级分布（Q1–Q3）
+                    班级分布
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-2 rotate-45 border border-[var(--box-neutral-stroke)] bg-[var(--bg-card)] inline-block" />

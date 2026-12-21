@@ -55,6 +55,7 @@ export interface Quiz {
   date: string; // YYYY-MM-DD
   maxScore: number;
   scores: Record<string, number>;
+  cellColors?: Record<string, string>;
   isSample: boolean;
   createdAtMs: number;
   updatedAtMs: number;
