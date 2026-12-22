@@ -2933,7 +2933,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     // Text-only automatic silent failover pipeline:
-    // super-vl (3 consecutive failures) -> nano-omni (3 consecutive failures) -> gemini-2.5-flash-lite
+    // super-vl (3 consecutive failures) -> nano-omni (3 consecutive failures) -> gemma-4-26b-a4b-it
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -3585,22 +3585,14 @@ const AI_MAX_HISTORY_TOTAL_CHARS = 16000;
 const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
-export type AiThinkingLevelValue = 'off' | 'low' | 'medium' | 'high';
+export type AiThinkingLevelValue = 'low' | 'medium' | 'high';
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 export const OPENROUTER_PRIMARY_TEXT_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
 export const OPENROUTER_FALLBACK_TEXT_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free';
 
-export const GEMINI_MODEL = 'gemini-2.5-flash-lite';
+export const GEMINI_MODEL = 'gemma-4-26b-a4b-it';
 const GEMINI_API_STREAM_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:streamGenerateContent?alt=sse`;
-// Official Gemini 2.5 Flash-Lite thinkingBudget values: 0 disables thinking,
-// minimum positive budget is 512, maximum is 24576.
-const GEMINI_THINKING_BUDGET_MAP: Record<AiThinkingLevelValue, number> = {
-  off: 0,
-  low: 1024,
-  medium: 8192,
-  high: 24576,
-};
 
 export interface AiRouteStage {
   provider: 'openrouter' | 'gemini';
@@ -3608,7 +3600,7 @@ export interface AiRouteStage {
   maxAttempts: number;
   includeReasoning: boolean;
   openRouterReasoning?: { effort: 'none' | 'low' | 'high' } | { enabled: boolean };
-  geminiThinkingConfig?: { thinkingBudget: number; includeThoughts: boolean };
+  geminiThinkingConfig?: { thinkingLevel: 'MINIMAL' | 'HIGH'; includeThoughts: boolean };
 }
 
 export function buildAiRouteStages(
@@ -3616,14 +3608,16 @@ export function buildAiRouteStages(
   thinkingLevel: AiThinkingLevelValue,
   keys: { hasOpenRouterKey: boolean; hasGeminiKey: boolean },
 ): AiRouteStage[] {
+  // gemma-4-26b-a4b-it: low/medium->thinking off (MINIMAL), high->thinking on (HIGH)
+  const gemmaThinkingEnabled = thinkingLevel === 'high';
   const geminiStage: AiRouteStage = {
     provider: 'gemini',
     model: GEMINI_MODEL,
     maxAttempts: 1,
-    includeReasoning: thinkingLevel !== 'off',
+    includeReasoning: gemmaThinkingEnabled,
     geminiThinkingConfig: {
-      thinkingBudget: GEMINI_THINKING_BUDGET_MAP[thinkingLevel],
-      includeThoughts: thinkingLevel !== 'off',
+      thinkingLevel: gemmaThinkingEnabled ? 'HIGH' : 'MINIMAL',
+      includeThoughts: gemmaThinkingEnabled,
     },
   };
 
@@ -3633,9 +3627,9 @@ export function buildAiRouteStages(
 
   const stages: AiRouteStage[] = [];
   if (keys.hasOpenRouterKey) {
-    // nvidia/nemotron-3.5-super-vl:free: off->none, low->low, medium->low, high->high
+    // nvidia/nemotron-3.5-super-vl:free: low->none, medium->low, high->high
     const primaryEffort: 'none' | 'low' | 'high' =
-      thinkingLevel === 'off' ? 'none' : thinkingLevel === 'high' ? 'high' : 'low';
+      thinkingLevel === 'low' ? 'none' : thinkingLevel === 'medium' ? 'low' : 'high';
     stages.push({
       provider: 'openrouter',
       model: OPENROUTER_PRIMARY_TEXT_MODEL,
@@ -3644,7 +3638,7 @@ export function buildAiRouteStages(
       openRouterReasoning: { effort: primaryEffort },
     });
 
-    // nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: off/low->disabled, medium/high->enabled
+    // nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: low->disabled, medium/high->enabled
     const nanoEnabled = thinkingLevel === 'medium' || thinkingLevel === 'high';
     stages.push({
       provider: 'openrouter',
@@ -4132,7 +4126,7 @@ function parseThinkingLevel(raw: unknown): AiThinkingLevelValue {
   if (typeof raw === 'string') {
     const lower = raw.trim().toLowerCase();
     if (lower === 'off' || lower === 'none') {
-      return 'off';
+      return 'low';
     }
     if (lower === 'low' || lower === 'medium' || lower === 'high') {
       return lower;

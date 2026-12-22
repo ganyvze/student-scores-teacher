@@ -198,7 +198,7 @@ function loadThinkingLevel(): AiThinkingLevel {
   if (typeof window === 'undefined' || !window.localStorage) return 'low';
   try {
     const raw = window.localStorage.getItem(THINKING_LEVEL_STORAGE_KEY);
-    if (raw === 'none' || raw === 'off') return 'off';
+    if (raw === 'none' || raw === 'off') return 'low';
     if (raw === 'low' || raw === 'medium' || raw === 'high') {
       return raw;
     }
@@ -459,7 +459,7 @@ export function AiModeView({
     autoScrollInterruptedRef.current = false;
     const attached = images;
     const requestedLevel = thinkingLevel;
-    const allowReasoning = requestedLevel !== 'off';
+    const allowReasoning = requestedLevel !== 'low';
     const contextHistory = extractAiContextHistory(messages);
 
     const userMsg: AiChatMessage = {
@@ -904,7 +904,7 @@ export function AiModeView({
 
         {submitting && (
           <div className="flex justify-start">
-            {thinkingLevel !== 'off' && liveReasoning ? (
+            {thinkingLevel !== 'low' && liveReasoning ? (
               <div className="w-full max-w-[95%] sm:max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3 bg-[var(--bg-card)] border border-[var(--border-default)]">
                 <ThinkingProcessBlock
                   reasoning={liveReasoning}

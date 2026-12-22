@@ -1470,7 +1470,7 @@ test('QR token AES-GCM encryption, parent URL settings, non-mutating view, lazy 
   assert.equal(stu1.parent_code_hash, await hashParentCode(stu1.parent_code_salt!, resetJson.code));
 });
 
-test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, stays read-only on propose, and applies batch atomically', async () => {
+test('AI mode enforces teacher role, streams Gemma 4 thoughts, stays read-only on propose, and applies batch atomically', async () => {
   const { db, tables } = createMockD1({
     initialStudents: [
       {
@@ -1570,7 +1570,7 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
   });
   assert.equal(missingKeyRes.status, 503);
 
-  // 3. Intercept Gemini 2.5 Flash Lite SSE stream and verify x-goog-api-key + thinkingConfig
+  // 3. Intercept Gemma 4 SSE stream and verify x-goog-api-key + thinkingConfig
   const originalFetch = globalThis.fetch;
   let capturedUrl = '';
   let capturedApiKeyHeader = '';
@@ -1624,9 +1624,9 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
 
     const encoder = new TextEncoder();
     const sseChunks = [
-      `data: ${JSON.stringify({ modelVersion: 'gemini-2.5-flash-lite', candidates: [{ content: { parts: [{ text: '先核对学生 ID 和已有分数，', thought: true }] } }] })}\n\n`,
-      `data: ${JSON.stringify({ modelVersion: 'gemini-2.5-flash-lite', candidates: [{ content: { parts: [{ text: '再生成受控变更列表。', thought: true }] } }] })}\n\n`,
-      `data: ${JSON.stringify({ modelVersion: 'gemini-2.5-flash-lite', candidates: [{ content: { parts: [{ text: '```json\n' + proposalContentJson + '\n```' }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ modelVersion: 'gemma-4-26b-a4b-it', candidates: [{ content: { parts: [{ text: '先核对学生 ID 和已有分数，', thought: true }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ modelVersion: 'gemma-4-26b-a4b-it', candidates: [{ content: { parts: [{ text: '再生成受控变更列表。', thought: true }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ modelVersion: 'gemma-4-26b-a4b-it', candidates: [{ content: { parts: [{ text: '```json\n' + proposalContentJson + '\n```' }] } }] })}\n\n`,
     ];
 
     const bodyStream = new ReadableStream<Uint8Array>({
@@ -1700,7 +1700,7 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
       actions: Array<Record<string, unknown>>;
     };
     assert.equal(proposeJson.ok, true);
-    assert.equal(proposeJson.model, 'gemini-2.5-flash-lite');
+    assert.equal(proposeJson.model, 'gemma-4-26b-a4b-it');
     assert.equal(proposeJson.reasoning, '先核对学生 ID 和已有分数，再生成受控变更列表。');
     assert.equal(proposeJson.actions.length, 5);
     assert.equal(proposeJson.actions[0].name, '陈明');
@@ -1713,32 +1713,32 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
 
   assert.equal(
     capturedUrl,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:streamGenerateContent?alt=sse',
+    'https://generativelanguage.googleapis.com/v1beta/models/gemma-4-26b-a4b-it:streamGenerateContent?alt=sse',
   );
   assert.equal(capturedUrl.includes('test-gemini-key'), false);
   assert.equal(capturedApiKeyHeader, 'test-gemini-key');
   const parsedCapturedBody = JSON.parse(capturedBodyJson) as {
     generationConfig: {
       responseMimeType: string;
-      thinkingConfig: { thinkingBudget: number; includeThoughts: boolean };
+      thinkingConfig: { thinkingLevel: 'MINIMAL' | 'HIGH'; includeThoughts: boolean };
     };
   };
   assert.equal(parsedCapturedBody.generationConfig.responseMimeType, 'application/json');
   assert.deepEqual(parsedCapturedBody.generationConfig.thinkingConfig, {
-    thinkingBudget: 24576,
+    thinkingLevel: 'HIGH',
     includeThoughts: true,
   });
 
-  // Verify off/low/medium/legacy none thinking budgets and reasoning suppression on off
-  const capturedBudgets: Array<{ thinkingBudget: number; includeThoughts: boolean }> = [];
+  // Verify legacy off/none + low/medium suppress thinking on Gemma 4, while high enables thinking
+  const capturedThinkingConfigs: Array<{ thinkingLevel: 'MINIMAL' | 'HIGH'; includeThoughts: boolean }> = [];
   globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
     const parsed = JSON.parse(String(init?.body ?? '{}')) as {
-      generationConfig: { thinkingConfig: { thinkingBudget: number; includeThoughts: boolean } };
+      generationConfig: { thinkingConfig: { thinkingLevel: 'MINIMAL' | 'HIGH'; includeThoughts: boolean } };
     };
-    capturedBudgets.push(parsed.generationConfig.thinkingConfig);
+    capturedThinkingConfigs.push(parsed.generationConfig.thinkingConfig);
     return new Response(
       JSON.stringify({
-        modelVersion: 'gemini-2.5-flash-lite',
+        modelVersion: 'gemma-4-26b-a4b-it',
         candidates: [
           {
             content: {
@@ -1754,7 +1754,7 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
     );
   };
   try {
-    const levelsToCheck = ['off', 'none', 'low', 'medium'] as const;
+    const levelsToCheck = ['off', 'none', 'low', 'medium', 'high'] as const;
     for (const lvl of levelsToCheck) {
       const res = await onRequest({
         request: new Request('https://example.pages.dev/api/ai/propose-edits', {
@@ -1770,17 +1770,18 @@ test('AI mode enforces teacher role, streams Gemini 2.5 Flash Lite thoughts, sta
       });
       assert.equal(res.status, 200);
       const json = (await res.json()) as Record<string, unknown>;
-      if (lvl === 'off' || lvl === 'none') {
-        assert.equal('reasoning' in json, false);
-      } else {
+      if (lvl === 'high') {
         assert.equal(json.reasoning, 'hidden\nhidden2');
+      } else {
+        assert.equal('reasoning' in json, false);
       }
     }
-    assert.deepEqual(capturedBudgets, [
-      { thinkingBudget: 0, includeThoughts: false },
-      { thinkingBudget: 0, includeThoughts: false },
-      { thinkingBudget: 1024, includeThoughts: true },
-      { thinkingBudget: 8192, includeThoughts: true },
+    assert.deepEqual(capturedThinkingConfigs, [
+      { thinkingLevel: 'MINIMAL', includeThoughts: false },
+      { thinkingLevel: 'MINIMAL', includeThoughts: false },
+      { thinkingLevel: 'MINIMAL', includeThoughts: false },
+      { thinkingLevel: 'MINIMAL', includeThoughts: false },
+      { thinkingLevel: 'HIGH', includeThoughts: true },
     ]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -2919,11 +2920,11 @@ test('Gemini multimodal requests send inlineData, handle safety/quota/key errors
     const encoder = new TextEncoder();
     const lines = [
       `data: ${JSON.stringify({
-        modelVersion: 'gemini-2.5-flash-lite',
+        modelVersion: 'gemma-4-26b-a4b-it',
         candidates: [{ content: { parts: [{ text: '查看成绩图片...', thought: true }] } }],
       })}\n\n`,
       `data: ${JSON.stringify({
-        modelVersion: 'gemini-2.5-flash-lite',
+        modelVersion: 'gemma-4-26b-a4b-it',
         candidates: [{ content: { parts: [{ text: JSON.stringify({ summary: '已识别成绩', actions: [] }) }] } }],
       })}\n\n`,
     ];
@@ -2946,7 +2947,7 @@ test('Gemini multimodal requests send inlineData, handle safety/quota/key errors
         body: JSON.stringify({
           prompt: '识别图片成绩',
           images: [{ mimeType: 'image/jpeg', base64Data: sampleBase64 }],
-          thinkingLevel: 'medium',
+          thinkingLevel: 'high',
         }),
       }),
       env,
@@ -3313,9 +3314,9 @@ function parseSseEvents(rawSse: string): Array<{ event: string; data: Record<str
 }
 
 test('buildAiRouteStages maps thinking levels per model for image and text-only routes', () => {
-  const levels = ['off', 'low', 'medium', 'high'] as const;
+  const levels = ['low', 'medium', 'high'] as const;
 
-  // Image requests always use a single Gemini 2.5 Flash Lite stage
+  // Image requests always use a single gemma-4-26b-a4b-it stage
   for (const level of levels) {
     const stages = buildAiRouteStages(true, level, {
       hasOpenRouterKey: true,
@@ -3325,26 +3326,24 @@ test('buildAiRouteStages maps thinking levels per model for image and text-only 
     assert.equal(stages[0].provider, 'gemini');
     assert.equal(stages[0].model, GEMINI_MODEL);
     assert.equal(stages[0].maxAttempts, 1);
+    assert.equal(GEMINI_MODEL, 'gemma-4-26b-a4b-it');
   }
 
-  // Text-only with both keys: super-vl (3) -> nano-omni (3) -> gemini (1)
+  // Text-only with both keys: super-vl (3) -> nano-omni (3) -> gemma-4-26b-a4b-it (1)
   const expectedPrimaryEffort: Record<(typeof levels)[number], 'none' | 'low' | 'high'> = {
-    off: 'none',
-    low: 'low',
+    low: 'none',
     medium: 'low',
     high: 'high',
   };
   const expectedNanoEnabled: Record<(typeof levels)[number], boolean> = {
-    off: false,
     low: false,
     medium: true,
     high: true,
   };
-  const expectedGeminiBudget: Record<(typeof levels)[number], number> = {
-    off: 0,
-    low: 1024,
-    medium: 8192,
-    high: 24576,
+  const expectedGemmaEnabled: Record<(typeof levels)[number], boolean> = {
+    low: false,
+    medium: false,
+    high: true,
   };
 
   for (const level of levels) {
@@ -3370,9 +3369,10 @@ test('buildAiRouteStages maps thinking levels per model for image and text-only 
     assert.equal(stages[2].model, GEMINI_MODEL);
     assert.equal(stages[2].maxAttempts, 1);
     assert.deepEqual(stages[2].geminiThinkingConfig, {
-      thinkingBudget: expectedGeminiBudget[level],
-      includeThoughts: level !== 'off',
+      thinkingLevel: expectedGemmaEnabled[level] ? 'HIGH' : 'MINIMAL',
+      includeThoughts: expectedGemmaEnabled[level],
     });
+    assert.equal(stages[2].includeReasoning, expectedGemmaEnabled[level]);
   }
 
   // OpenRouter-only text route omits Gemini fallback
@@ -3522,8 +3522,7 @@ test('Hybrid AI routing uses Gemini for images, OpenRouter super-vl for text, an
   };
   try {
     for (const [lvl, expectedEffort] of [
-      ['off', 'none'],
-      ['low', 'low'],
+      ['low', 'none'],
       ['medium', 'low'],
       ['high', 'high'],
     ] as const) {
@@ -3541,7 +3540,7 @@ test('Hybrid AI routing uses Gemini for images, OpenRouter super-vl for text, an
       const resultEvent = events.find((e) => e.event === 'result');
       assert.ok(resultEvent);
       assert.equal(resultEvent.data.model, OPENROUTER_PRIMARY_TEXT_MODEL);
-      if (lvl === 'off') {
+      if (lvl === 'low') {
         assert.equal('reasoning' in resultEvent.data, false);
       } else {
         assert.equal(resultEvent.data.reasoning, 'super-vl 思考内容');
@@ -3626,7 +3625,10 @@ test('Hybrid AI routing uses Gemini for images, OpenRouter super-vl for text, an
       });
       assert.equal(res.status, 200);
       const events = parseSseEvents(await res.text());
-      assert.ok(events.some((e) => e.event === 'reasoning_reset'));
+      assert.equal(
+        events.some((e) => e.event === 'reasoning_reset'),
+        lvl !== 'low',
+      );
       const resultEvent = events.find((e) => e.event === 'result');
       assert.ok(resultEvent);
       assert.equal(resultEvent.data.model, OPENROUTER_FALLBACK_TEXT_MODEL);
