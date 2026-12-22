@@ -139,7 +139,7 @@ export interface ClassChartPoint {
   percentBoxPlot: BoxPlotStats | null;
 }
 
-export type AiThinkingLevel = 'none' | 'low' | 'high';
+export type AiThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
 export interface AddStudentAction {
   type: 'add_student';

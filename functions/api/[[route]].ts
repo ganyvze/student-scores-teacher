@@ -27,6 +27,7 @@ export interface Env {
   COOKIE_SECRET?: string;
   PARENT_APP_URL?: string;
   OPENROUTER_API_KEY?: string;
+  GEMINI_API_KEY?: string;
 }
 
 export interface PagesContext {
@@ -2299,13 +2300,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
   // POST /api/ai/propose-edits (STRICTLY READ-ONLY & CLASS-ISOLATED — never reads or writes other classes)
   if (path === '/api/ai/propose-edits' && method === 'POST') {
-    const apiKey = env.OPENROUTER_API_KEY?.trim() ?? '';
-    if (!apiKey) {
-      return jsonResponse(
-        { error: '尚未配置 OPENROUTER_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
-        503,
-      );
-    }
+    const openRouterApiKey = env.OPENROUTER_API_KEY?.trim() ?? '';
+    const geminiApiKey = env.GEMINI_API_KEY?.trim() ?? '';
 
     const body = await readJsonBody<{
       classId?: unknown;
@@ -2327,7 +2323,6 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const prompt =
       typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 4000) : '';
     const thinkingLevel = parseThinkingLevel(body.thinkingLevel);
-    const includeReasoning = thinkingLevel !== 'none';
     const sanitizedHistory = sanitizeAiHistory(body.history);
 
     const parsedImages = sanitizeAiImages(body.images);
@@ -2344,6 +2339,23 @@ export async function onRequest(context: PagesContext): Promise<Response> {
               : '请输入修改指令',
         },
         400,
+      );
+    }
+
+    const hasImages = parsedImages.images.length > 0;
+    if (hasImages && !geminiApiKey) {
+      return jsonResponse(
+        { error: '尚未配置 GEMINI_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。' },
+        503,
+      );
+    }
+    if (!hasImages && !openRouterApiKey && !geminiApiKey) {
+      return jsonResponse(
+        {
+          error:
+            '尚未配置 OPENROUTER_API_KEY 或 GEMINI_API_KEY 环境变量，请在 Cloudflare Pages 后台配置后重试。',
+        },
+        503,
       );
     }
 
@@ -2469,44 +2481,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       `老师指令：${prompt}`,
     ].join('\n\n');
 
-    const hasImages = parsedImages.images.length > 0;
-    const userContentParts: Array<Record<string, unknown>> = [
-      { type: 'text', text: contextPayloadText },
-    ];
-    for (const img of parsedImages.images) {
-      userContentParts.push({
-        type: 'image_url',
-        image_url: {
-          url: `data:${img.mimeType};base64,${img.base64Data}`,
-        },
-      });
-    }
-
-    const baseMessages = [
-      { role: 'system', content: systemInstructionText },
-      ...sanitizedHistory,
-      { role: 'user', content: userContentParts },
-    ];
-
-    const buildOpenRouterPayload = (opts: {
-      model: string;
-      models?: readonly string[];
-      includeReasoningParam: boolean;
-    }): Record<string, unknown> => {
-      const payload: Record<string, unknown> = {
-        model: opts.model,
-        stream: true,
-        messages: baseMessages,
-        provider: { allow_fallbacks: true },
-      };
-      if (opts.models && opts.models.length > 0) {
-        payload.models = [...opts.models];
-      }
-      if (opts.includeReasoningParam) {
-        payload.reasoning = { effort: thinkingLevel };
-      }
-      return payload;
-    };
+    const routeStages = buildAiRouteStages(hasImages, thinkingLevel, {
+      hasOpenRouterKey: Boolean(openRouterApiKey),
+      hasGeminiKey: Boolean(geminiApiKey),
+    });
 
     const requestOrigin = (() => {
       try {
@@ -2518,134 +2496,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const openRouterHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${openRouterApiKey}`,
       'X-Title': 'Jianji Gradebook',
     };
     if (requestOrigin) {
       openRouterHeaders['HTTP-Referer'] = requestOrigin;
     }
 
-    const primaryPayload = buildOpenRouterPayload({
-      model: OPENROUTER_MODEL,
-      models: hasImages ? OPENROUTER_IMAGE_MODELS : undefined,
-      includeReasoningParam: true,
-    });
-
-    const sendOpenRouterRequest = async (
-      payload: Record<string, unknown>,
-    ): Promise<Response | null> => {
-      try {
-        return await fetch(OPENROUTER_API_URL, {
-          method: 'POST',
-          headers: openRouterHeaders,
-          body: JSON.stringify(payload),
-        });
-      } catch {
-        return null;
-      }
-    };
-
-    const buildRetryPayload = (
-      errorInfo: OpenRouterErrorInfo,
-      hadReasoningParam: boolean,
-      usedFallbackModel: boolean,
-      httpStatus?: number,
-    ): { payload: Record<string, unknown>; model: string; hasReasoning: boolean; isFallback: boolean } | null => {
-      if (httpStatus === 401 || httpStatus === 403 || errorInfo.code === 401 || errorInfo.code === 403) {
-        return null;
-      }
-      if (errorInfo.shouldRetryWithoutReasoning && hadReasoningParam) {
-        const retryModel = usedFallbackModel ? OPENROUTER_IMAGE_FALLBACK_PRIMARY : OPENROUTER_MODEL;
-        const retryModels = hasImages
-          ? usedFallbackModel
-            ? OPENROUTER_IMAGE_FALLBACK_CHAIN
-            : OPENROUTER_IMAGE_MODELS
-          : undefined;
-        return {
-          payload: buildOpenRouterPayload({
-            model: retryModel,
-            models: retryModels,
-            includeReasoningParam: false,
-          }),
-          model: retryModel,
-          hasReasoning: false,
-          isFallback: usedFallbackModel,
-        };
-      }
-      if (hasImages && !usedFallbackModel && errorInfo.isProviderFailure) {
-        return {
-          payload: buildOpenRouterPayload({
-            model: OPENROUTER_IMAGE_FALLBACK_PRIMARY,
-            models: OPENROUTER_IMAGE_FALLBACK_CHAIN,
-            includeReasoningParam: hadReasoningParam,
-          }),
-          model: OPENROUTER_IMAGE_FALLBACK_PRIMARY,
-          hasReasoning: hadReasoningParam,
-          isFallback: true,
-        };
-      }
-      return null;
-    };
-
-    let activeModel = OPENROUTER_MODEL;
-    let activeHasReasoning = true;
-    let usedFallbackModel = false;
-    let retryUsed = false;
-
-    let upstreamRes = await sendOpenRouterRequest(primaryPayload);
-    if (!upstreamRes) {
-      return jsonResponse({ error: '连接 OpenRouter 服务失败，请稍后重试' }, 502);
-    }
-
-    if (!upstreamRes.ok) {
-      let errInfo = extractOpenRouterErrorInfo(null, `HTTP ${upstreamRes.status}`);
-      try {
-        const errBody = (await upstreamRes.json()) as { error?: unknown };
-        errInfo = extractOpenRouterErrorInfo(errBody?.error, `HTTP ${upstreamRes.status}`);
-      } catch {
-        // Keep HTTP status fallback
-      }
-
-      const retrySpec = !retryUsed
-        ? buildRetryPayload(errInfo, activeHasReasoning, usedFallbackModel, upstreamRes.status)
-        : null;
-      if (retrySpec) {
-        retryUsed = true;
-        const retryRes = await sendOpenRouterRequest(retrySpec.payload);
-        if (retryRes) {
-          upstreamRes = retryRes;
-          activeModel = retrySpec.model;
-          activeHasReasoning = retrySpec.hasReasoning;
-          usedFallbackModel = retrySpec.isFallback;
-        }
-      }
-
-      if (!upstreamRes.ok) {
-        let finalErrInfo = errInfo;
-        if (retryUsed) {
-          try {
-            const errBody = (await upstreamRes.json()) as { error?: unknown };
-            finalErrInfo = extractOpenRouterErrorInfo(errBody?.error, `HTTP ${upstreamRes.status}`);
-          } catch {
-            finalErrInfo = extractOpenRouterErrorInfo(null, `HTTP ${upstreamRes.status}`);
-          }
-        }
-        return jsonResponse(
-          {
-            error: finalErrInfo.displayMessage
-              ? `OpenRouter 接口返回错误：${finalErrInfo.displayMessage}`
-              : `OpenRouter 接口返回错误（${upstreamRes.status}）`,
-          },
-          upstreamRes.status === 429 || finalErrInfo.code === 429 ? 429 : 502,
-        );
-      }
-    }
-
     const buildNormalizedProposal = (
       rawContent: string,
       reasoningText: string,
       thinkingDurationMs: number,
-      respondedModel?: string,
+      includeReasoning: boolean,
+      respondedModel: string,
     ):
       | {
           ok: true;
@@ -2689,33 +2552,285 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         ok: true,
         summary,
         actions,
-        model: respondedModel?.trim() || activeModel,
+        model: respondedModel.trim(),
         ...(cleanedReasoning ? { reasoning: cleanedReasoning.slice(0, 24_000) } : {}),
         ...(durationSec !== undefined ? { thinkingDurationSec: durationSec } : {}),
       };
     };
 
-    const handleNonStreamJson = async (
+    const buildUpstreamRequest = (stage: AiRouteStage): { url: string; init: RequestInit } => {
+      if (stage.provider === 'gemini') {
+        const userParts: Array<Record<string, unknown>> = [{ text: contextPayloadText }];
+        for (const img of parsedImages.images) {
+          userParts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.base64Data,
+            },
+          });
+        }
+        const geminiContents = [
+          ...sanitizedHistory.map((item) => ({
+            role: item.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: item.content }],
+          })),
+          { role: 'user', parts: userParts },
+        ];
+        const geminiPayload = {
+          systemInstruction: {
+            parts: [{ text: systemInstructionText }],
+          },
+          contents: geminiContents,
+          generationConfig: {
+            responseMimeType: 'application/json',
+            thinkingConfig: stage.geminiThinkingConfig,
+          },
+        };
+        return {
+          url: GEMINI_API_STREAM_URL,
+          init: {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiApiKey,
+            },
+            body: JSON.stringify(geminiPayload),
+          },
+        };
+      }
+
+      const openRouterPayload: Record<string, unknown> = {
+        model: stage.model,
+        stream: true,
+        messages: [
+          { role: 'system', content: systemInstructionText },
+          ...sanitizedHistory,
+          { role: 'user', content: contextPayloadText },
+        ],
+        provider: { allow_fallbacks: true },
+      };
+      if (stage.openRouterReasoning) {
+        openRouterPayload.reasoning = stage.openRouterReasoning;
+      }
+      return {
+        url: OPENROUTER_API_URL,
+        init: {
+          method: 'POST',
+          headers: openRouterHeaders,
+          body: JSON.stringify(openRouterPayload),
+        },
+      };
+    };
+
+    const extractGeminiChunk = (
+      chunk: Record<string, unknown>,
+    ): {
+      modelVersion?: string;
+      thoughtParts: string[];
+      textParts: string[];
+      blockedReason?: string;
+      errInfo?: GeminiErrorInfo;
+    } => {
+      if (chunk.error) {
+        return {
+          thoughtParts: [],
+          textParts: [],
+          errInfo: extractGeminiErrorInfo(chunk.error, 'Gemini 流式返回错误'),
+        };
+      }
+      const modelVersion =
+        typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()
+          ? chunk.modelVersion.trim()
+          : undefined;
+      const feedback =
+        chunk.promptFeedback && typeof chunk.promptFeedback === 'object'
+          ? (chunk.promptFeedback as Record<string, unknown>)
+          : null;
+      if (feedback && typeof feedback.blockReason === 'string' && feedback.blockReason.trim()) {
+        return {
+          modelVersion,
+          thoughtParts: [],
+          textParts: [],
+          blockedReason: `内容未通过安全检查（${sanitizeDiagnosticText(feedback.blockReason, 60)}）`,
+        };
+      }
+
+      const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : [];
+      const first =
+        candidates[0] && typeof candidates[0] === 'object'
+          ? (candidates[0] as Record<string, unknown>)
+          : null;
+      if (!first) {
+        return { modelVersion, thoughtParts: [], textParts: [] };
+      }
+
+      const contentObj =
+        first.content && typeof first.content === 'object'
+          ? (first.content as Record<string, unknown>)
+          : null;
+      const parts = Array.isArray(contentObj?.parts) ? contentObj.parts : [];
+      const thoughtParts: string[] = [];
+      const textParts: string[] = [];
+      for (const rawPart of parts) {
+        if (!rawPart || typeof rawPart !== 'object') continue;
+        const part = rawPart as Record<string, unknown>;
+        if (typeof part.text !== 'string' || !part.text) continue;
+        if (part.thought === true) {
+          thoughtParts.push(part.text);
+        } else {
+          textParts.push(part.text);
+        }
+      }
+
+      const finishReason =
+        typeof first.finishReason === 'string' ? first.finishReason.trim().toUpperCase() : '';
+      const blockedReason =
+        textParts.length === 0 &&
+        (finishReason === 'SAFETY' || finishReason === 'RECITATION' || finishReason === 'BLOCKLIST')
+          ? `回复因安全策略被拦截（${finishReason}）`
+          : undefined;
+
+      return { modelVersion, thoughtParts, textParts, blockedReason };
+    };
+
+    const parseUpstreamHttpError = async (
+      stage: AiRouteStage,
       res: Response,
-      fallbackModelName: string,
+    ): Promise<{ message: string; status: number; skipRemainingSameProvider: boolean }> => {
+      if (stage.provider === 'gemini') {
+        let errInfo = extractGeminiErrorInfo(null, `HTTP ${res.status}`);
+        try {
+          const errBody = (await res.json()) as { error?: unknown };
+          errInfo = extractGeminiErrorInfo(errBody?.error, `HTTP ${res.status}`);
+        } catch {
+          // Keep HTTP status fallback
+        }
+        const isQuota =
+          res.status === 429 ||
+          errInfo.code === 429 ||
+          errInfo.statusText === 'RESOURCE_EXHAUSTED';
+        const isKeyError =
+          res.status === 401 ||
+          res.status === 403 ||
+          errInfo.code === 401 ||
+          errInfo.code === 403 ||
+          errInfo.statusText === 'PERMISSION_DENIED' ||
+          errInfo.statusText === 'API_KEY_INVALID' ||
+          errInfo.message.toLowerCase().includes('api key not valid');
+        return {
+          message: isKeyError
+            ? 'Gemini API Key 无效或无权访问，请检查 GEMINI_API_KEY 环境变量。'
+            : errInfo.displayMessage
+              ? `Gemini 接口返回错误：${errInfo.displayMessage}`
+              : `Gemini 接口返回错误（${res.status}）`,
+          status: isQuota ? 429 : 502,
+          skipRemainingSameProvider: isKeyError,
+        };
+      }
+
+      let errInfo = extractOpenRouterErrorInfo(null, `HTTP ${res.status}`);
+      try {
+        const errBody = (await res.json()) as { error?: unknown };
+        errInfo = extractOpenRouterErrorInfo(errBody?.error, `HTTP ${res.status}`);
+      } catch {
+        // Keep HTTP status fallback
+      }
+      const isKeyError =
+        res.status === 401 || res.status === 403 || errInfo.code === 401 || errInfo.code === 403;
+      return {
+        message: isKeyError
+          ? 'OpenRouter API Key 无效或无权访问，请检查 OPENROUTER_API_KEY 环境变量。'
+          : errInfo.displayMessage
+            ? `OpenRouter 接口返回错误：${errInfo.displayMessage}`
+            : `OpenRouter 接口返回错误（${res.status}）`,
+        status: res.status === 429 || errInfo.code === 429 ? 429 : 502,
+        skipRemainingSameProvider: isKeyError,
+      };
+    };
+
+    const parseNonStreamStageResponse = async (
+      stage: AiRouteStage,
+      res: Response,
     ): Promise<
       | { ok: true; outcome: Record<string, unknown> }
-      | { ok: false; errInfo: OpenRouterErrorInfo; parseFailed?: string }
+      | { ok: false; error: string; status: number }
     > => {
-      let jsonBody: Record<string, unknown>;
+      let rawJson: unknown;
       try {
-        jsonBody = (await res.json()) as Record<string, unknown>;
+        rawJson = await res.json();
       } catch {
         return {
           ok: false,
-          errInfo: extractOpenRouterErrorInfo(null, ''),
-          parseFailed: 'OpenRouter 响应格式无法解析，请重试',
+          error:
+            stage.provider === 'gemini'
+              ? 'Gemini 响应格式无法解析，请重试'
+              : 'OpenRouter 响应格式无法解析，请重试',
+          status: 502,
         };
       }
+
+      if (stage.provider === 'gemini') {
+        const chunks = Array.isArray(rawJson)
+          ? rawJson.filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+          : rawJson && typeof rawJson === 'object'
+            ? [rawJson as Record<string, unknown>]
+            : [];
+
+        let rawContent = '';
+        let rawReasoning = '';
+        let responseModel = stage.model;
+        let blockedReason = '';
+
+        for (const chunk of chunks) {
+          const extracted = extractGeminiChunk(chunk);
+          if (extracted.errInfo) {
+            const isQuota =
+              extracted.errInfo.code === 429 ||
+              extracted.errInfo.statusText === 'RESOURCE_EXHAUSTED';
+            return {
+              ok: false,
+              error: extracted.errInfo.displayMessage
+                ? `Gemini 接口返回错误：${extracted.errInfo.displayMessage}`
+                : 'Gemini 接口返回错误',
+              status: isQuota ? 429 : 502,
+            };
+          }
+          if (extracted.modelVersion) responseModel = extracted.modelVersion;
+          if (extracted.thoughtParts.length > 0) rawReasoning += extracted.thoughtParts.join('');
+          if (extracted.textParts.length > 0) rawContent += extracted.textParts.join('');
+          if (extracted.blockedReason) blockedReason = extracted.blockedReason;
+        }
+
+        if (!rawContent.trim() && blockedReason) {
+          return { ok: false, error: blockedReason, status: 502 };
+        }
+        const { visibleText, thinkText } = splitInlineThinkTags(rawContent);
+        const mergedReasoning = [rawReasoning, thinkText].filter(Boolean).join('\n').trim();
+        const outcome = buildNormalizedProposal(
+          visibleText,
+          mergedReasoning,
+          0,
+          stage.includeReasoning,
+          responseModel,
+        );
+        if (!outcome.ok) {
+          return { ok: false, error: outcome.error, status: 502 };
+        }
+        return { ok: true, outcome };
+      }
+
+      const jsonBody =
+        rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)
+          ? (rawJson as Record<string, unknown>)
+          : {};
       if (jsonBody.error) {
+        const errInfo = extractOpenRouterErrorInfo(jsonBody.error, 'OpenRouter 接口返回错误');
         return {
           ok: false,
-          errInfo: extractOpenRouterErrorInfo(jsonBody.error, 'OpenRouter 接口返回错误'),
+          error: errInfo.displayMessage
+            ? `OpenRouter 接口返回错误：${errInfo.displayMessage}`
+            : 'OpenRouter 接口返回错误',
+          status: errInfo.code === 429 ? 429 : 502,
         };
       }
       const choices = Array.isArray(jsonBody.choices) ? jsonBody.choices : [];
@@ -2734,74 +2849,93 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const responseModel =
         typeof jsonBody.model === 'string' && jsonBody.model.trim()
           ? jsonBody.model.trim()
-          : fallbackModelName;
-      const outcome = buildNormalizedProposal(visibleText, mergedReasoning, 0, responseModel);
+          : stage.model;
+      const outcome = buildNormalizedProposal(
+        visibleText,
+        mergedReasoning,
+        0,
+        stage.includeReasoning,
+        responseModel,
+      );
       if (!outcome.ok) {
-        return {
-          ok: false,
-          errInfo: extractOpenRouterErrorInfo(null, ''),
-          parseFailed: outcome.error,
-        };
+        return { ok: false, error: outcome.error, status: 502 };
       }
       return { ok: true, outcome };
     };
 
-    const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+    const isMultiAttemptRoute =
+      routeStages.length > 1 || (routeStages[0]?.maxAttempts ?? 1) > 1;
 
-    // Non-streaming JSON fallback (if upstream returns application/json directly)
-    if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
-      let parsedRes = await handleNonStreamJson(upstreamRes, activeModel);
-      if (!parsedRes.ok && !parsedRes.parseFailed && !retryUsed) {
-        const retrySpec = buildRetryPayload(
-          parsedRes.errInfo,
-          activeHasReasoning,
-          usedFallbackModel,
-        );
-        if (retrySpec) {
-          retryUsed = true;
-          const retryRes = await sendOpenRouterRequest(retrySpec.payload);
-          if (retryRes && retryRes.ok) {
-            upstreamRes = retryRes;
-            activeModel = retrySpec.model;
-            activeHasReasoning = retrySpec.hasReasoning;
-            usedFallbackModel = retrySpec.isFallback;
-            const retryType = (retryRes.headers.get('content-type') ?? '').toLowerCase();
-            if (!retryType.includes('text/event-stream') || !retryRes.body) {
-              parsedRes = await handleNonStreamJson(retryRes, activeModel);
-            } else {
-              // Proceed into SSE streaming below with retryRes
-              parsedRes = { ok: true, outcome: { __stream: true } };
-            }
+    // Fast direct path for image requests (single Gemini attempt; frontend retry loop applies)
+    if (!isMultiAttemptRoute) {
+      const stage = routeStages[0];
+      const { url, init } = buildUpstreamRequest(stage);
+      let upstreamRes: Response | null = null;
+      try {
+        upstreamRes = await fetch(url, init);
+      } catch {
+        upstreamRes = null;
+      }
+      if (!upstreamRes) {
+        return jsonResponse({ error: '连接 Gemini 服务失败，请稍后重试' }, 502);
+      }
+      if (!upstreamRes.ok) {
+        const parsedErr = await parseUpstreamHttpError(stage, upstreamRes);
+        return jsonResponse({ error: parsedErr.message }, parsedErr.status);
+      }
+      const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+      if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
+        const jsonOutcome = await parseNonStreamStageResponse(stage, upstreamRes);
+        if (!jsonOutcome.ok) {
+          return jsonResponse({ error: jsonOutcome.error }, jsonOutcome.status);
+        }
+        return jsonResponse(jsonOutcome.outcome);
+      }
+
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const streamBody = upstreamRes.body;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const sendEvent = (event: string, data: unknown) => {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+            );
+          };
+          const result = await consumeAiSseStream({
+            stage,
+            streamBody,
+            decoder,
+            sendEvent,
+            extractGeminiChunk,
+            buildNormalizedProposal,
+          });
+          if (result.ok && result.outcome) {
+            sendEvent('result', result.outcome);
+          } else {
+            sendEvent('error', {
+              error: result.error || 'Gemini 流式返回错误',
+              status: result.status || 502,
+            });
           }
-        }
-      }
+          controller.close();
+        },
+      });
 
-      if (!parsedRes.ok) {
-        if (parsedRes.parseFailed) {
-          return jsonResponse({ error: parsedRes.parseFailed }, 502);
-        }
-        return jsonResponse(
-          {
-            error: parsedRes.errInfo.displayMessage
-              ? `OpenRouter 接口返回错误：${parsedRes.errInfo.displayMessage}`
-              : 'OpenRouter 接口返回错误',
-          },
-          parsedRes.errInfo.code === 429 ? 429 : 502,
-        );
-      }
-      if (!('__stream' in parsedRes.outcome)) {
-        return jsonResponse(parsedRes.outcome);
-      }
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store, private',
+          'X-Accel-Buffering': 'no',
+        },
+      });
     }
 
-    // Stream real SSE reasoning deltas -> thinking_done -> final validated proposal JSON
+    // Text-only automatic silent failover pipeline:
+    // super-vl (3 consecutive failures) -> nano-omni (3 consecutive failures) -> gemini-2.5-flash-lite
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const initialStreamBody = upstreamRes.body;
-    if (!initialStreamBody) {
-      return jsonResponse({ error: 'OpenRouter 响应流为空，请重试' }, 502);
-    }
-
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const sendEvent = (event: string, data: unknown) => {
@@ -2810,281 +2944,93 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           );
         };
 
-        const consumeAttempt = async (
-          resBody: ReadableStream<Uint8Array>,
-          attemptModel: string,
-        ): Promise<{
-          ok: boolean;
-          outcome?: Record<string, unknown>;
-          errInfo?: OpenRouterErrorInfo;
-          emittedAny: boolean;
-          parseFailed?: string;
-        }> => {
-          const reader = resBody.getReader();
-          let sseBuffer = '';
-          let fullContent = '';
-          let fullReasoning = '';
-          let respondedModel = attemptModel;
-          let thinkingStartMs: number | null = null;
-          let thinkingEndMs: number | null = null;
-          let thinkingDoneSent = false;
-          let emittedAny = false;
-          let streamErrInfo: OpenRouterErrorInfo | null = null;
+        let lastError = 'AI 服务暂时不可用，请稍后重试';
+        let lastStatus = 502;
+        let emittedAnyReasoning = false;
+        let skipProvider: AiRouteStage['provider'] | null = null;
 
-          // Stateful splitter for inline <think>...</think> blocks emitted inside content deltas
-          let insideThinkTag = false;
-          let tagCarry = '';
+        for (const stage of routeStages) {
+          if (skipProvider && stage.provider === skipProvider) {
+            continue;
+          }
 
-          const emitReasoning = (chunk: string) => {
-            if (!includeReasoning || !chunk) return;
-            if (thinkingStartMs === null) {
-              thinkingStartMs = Date.now();
+          for (let attempt = 1; attempt <= stage.maxAttempts; attempt++) {
+            if (emittedAnyReasoning) {
+              sendEvent('reasoning_reset', {});
+              emittedAnyReasoning = false;
             }
-            fullReasoning += chunk;
-            emittedAny = true;
-            sendEvent('reasoning', { delta: chunk });
-          };
 
-          const markThinkingDone = () => {
-            if (thinkingDoneSent || thinkingStartMs === null) return;
-            thinkingDoneSent = true;
-            thinkingEndMs = Date.now();
-            sendEvent('thinking_done', {
-              durationMs: Math.max(0, thinkingEndMs - thinkingStartMs),
-            });
-          };
+            const { url, init } = buildUpstreamRequest(stage);
+            let upstreamRes: Response | null = null;
+            try {
+              upstreamRes = await fetch(url, init);
+            } catch {
+              upstreamRes = null;
+            }
 
-          const processContentChunk = (rawChunk: string, flushAll = false) => {
-            let input = tagCarry + rawChunk;
-            tagCarry = '';
+            if (!upstreamRes) {
+              lastError =
+                stage.provider === 'gemini'
+                  ? '连接 Gemini 服务失败，请稍后重试'
+                  : '连接 OpenRouter 服务失败，请稍后重试';
+              lastStatus = 502;
+              continue;
+            }
 
-            while (input.length > 0) {
-              if (insideThinkTag) {
-                const closeIdx = input.indexOf('</think>');
-                if (closeIdx !== -1) {
-                  emitReasoning(input.slice(0, closeIdx));
-                  insideThinkTag = false;
-                  input = input.slice(closeIdx + 8);
-                  continue;
-                }
-                if (!flushAll) {
-                  const tailKeep = findPartialTagSuffixLength(input, '</think>');
-                  if (tailKeep > 0) {
-                    emitReasoning(input.slice(0, input.length - tailKeep));
-                    tagCarry = input.slice(input.length - tailKeep);
-                    return;
-                  }
-                }
-                emitReasoning(input);
-                return;
-              } else {
-                const openIdx = input.indexOf('<think>');
-                if (openIdx !== -1) {
-                  const before = input.slice(0, openIdx);
-                  if (before.trim()) {
-                    markThinkingDone();
-                  }
-                  fullContent += before;
-                  insideThinkTag = true;
-                  input = input.slice(openIdx + 7);
-                  continue;
-                }
-                if (!flushAll) {
-                  const tailKeep = findPartialTagSuffixLength(input, '<think>');
-                  if (tailKeep > 0) {
-                    const safe = input.slice(0, input.length - tailKeep);
-                    if (safe.trim()) {
-                      markThinkingDone();
-                    }
-                    fullContent += safe;
-                    tagCarry = input.slice(input.length - tailKeep);
-                    return;
-                  }
-                }
-                if (input.trim()) {
-                  markThinkingDone();
-                }
-                fullContent += input;
+            if (!upstreamRes.ok) {
+              const parsedErr = await parseUpstreamHttpError(stage, upstreamRes);
+              lastError = parsedErr.message;
+              lastStatus = parsedErr.status;
+              if (parsedErr.skipRemainingSameProvider) {
+                skipProvider = stage.provider;
+                break;
+              }
+              continue;
+            }
+
+            const upstreamType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
+            if (!upstreamType.includes('text/event-stream') || !upstreamRes.body) {
+              const jsonOutcome = await parseNonStreamStageResponse(stage, upstreamRes);
+              if (jsonOutcome.ok) {
+                sendEvent('result', jsonOutcome.outcome);
+                controller.close();
                 return;
               }
-            }
-          };
-
-          const processUpstreamLine = (line: string) => {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith(':')) return;
-            if (!trimmed.startsWith('data:')) return;
-            const payloadStr = trimmed.slice(5).trim();
-            if (!payloadStr || payloadStr === '[DONE]') return;
-
-            let parsedChunk: Record<string, unknown>;
-            try {
-              parsedChunk = JSON.parse(payloadStr) as Record<string, unknown>;
-            } catch {
-              return;
+              lastError = jsonOutcome.error;
+              lastStatus = jsonOutcome.status;
+              continue;
             }
 
-            if (typeof parsedChunk.model === 'string' && parsedChunk.model.trim()) {
-              respondedModel = parsedChunk.model.trim();
-            }
-
-            if (parsedChunk.error) {
-              streamErrInfo = extractOpenRouterErrorInfo(
-                parsedChunk.error,
-                'OpenRouter 流式返回错误',
-              );
-              return;
-            }
-
-            const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
-            const first =
-              choices[0] && typeof choices[0] === 'object'
-                ? (choices[0] as Record<string, unknown>)
-                : null;
-            if (!first) return;
-
-            const delta =
-              first.delta && typeof first.delta === 'object'
-                ? (first.delta as Record<string, unknown>)
-                : null;
-            if (!delta) return;
-
-            const reasoningDelta = extractOpenRouterReasoningText(delta);
-            if (reasoningDelta) {
-              emitReasoning(reasoningDelta);
-            }
-
-            const contentDelta = extractOpenRouterMessageText(delta.content);
-            if (contentDelta) {
-              processContentChunk(contentDelta, false);
-            }
-          };
-
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              sseBuffer += decoder.decode(value, { stream: true });
-              const lines = sseBuffer.split(/\r?\n/);
-              sseBuffer = lines.pop() ?? '';
-              for (const line of lines) {
-                processUpstreamLine(line);
-                if (streamErrInfo) break;
-              }
-              if (streamErrInfo) break;
-            }
-
-            if (!streamErrInfo) {
-              const tail = sseBuffer + decoder.decode();
-              if (tail.trim()) {
-                for (const line of tail.split(/\r?\n/)) {
-                  processUpstreamLine(line);
-                }
-              }
-              processContentChunk('', true);
-              markThinkingDone();
-            }
-
-            if (streamErrInfo) {
-              return { ok: false, errInfo: streamErrInfo, emittedAny };
-            }
-            const durationMs =
-              thinkingStartMs !== null
-                ? Math.max(0, (thinkingEndMs ?? Date.now()) - thinkingStartMs)
-                : 0;
-            const outcome = buildNormalizedProposal(
-              fullContent,
-              fullReasoning,
-              durationMs,
-              respondedModel,
-            );
-            if (!outcome.ok) {
-              return { ok: false, emittedAny, parseFailed: outcome.error };
-            }
-            return { ok: true, outcome, emittedAny };
-          } catch {
-            return { ok: false, emittedAny, parseFailed: '读取 AI 流式响应失败，请重试' };
-          } finally {
-            try {
-              reader.releaseLock();
-            } catch {
-              // Ignore
-            }
-          }
-        };
-
-        try {
-          let result = await consumeAttempt(initialStreamBody, activeModel);
-
-          if (!result.ok && result.errInfo && !result.emittedAny && !retryUsed) {
-            const retrySpec = buildRetryPayload(
-              result.errInfo,
-              activeHasReasoning,
-              usedFallbackModel,
-            );
-            if (retrySpec) {
-              retryUsed = true;
-              const retryRes = await sendOpenRouterRequest(retrySpec.payload);
-              if (retryRes && retryRes.ok) {
-                activeModel = retrySpec.model;
-                activeHasReasoning = retrySpec.hasReasoning;
-                usedFallbackModel = retrySpec.isFallback;
-                const retryType = (retryRes.headers.get('content-type') ?? '').toLowerCase();
-                if (!retryType.includes('text/event-stream') || !retryRes.body) {
-                  const jsonOutcome = await handleNonStreamJson(retryRes, activeModel);
-                  if (jsonOutcome.ok) {
-                    result = { ok: true, outcome: jsonOutcome.outcome, emittedAny: false };
-                  } else {
-                    result = {
-                      ok: false,
-                      errInfo: jsonOutcome.errInfo,
-                      emittedAny: false,
-                      parseFailed: jsonOutcome.parseFailed,
-                    };
-                  }
-                } else {
-                  result = await consumeAttempt(retryRes.body, activeModel);
-                }
-              } else if (retryRes && !retryRes.ok) {
-                try {
-                  const errBody = (await retryRes.json()) as { error?: unknown };
-                  result = {
-                    ok: false,
-                    emittedAny: false,
-                    errInfo: extractOpenRouterErrorInfo(
-                      errBody?.error,
-                      `HTTP ${retryRes.status}`,
-                    ),
-                  };
-                } catch {
-                  result = {
-                    ok: false,
-                    emittedAny: false,
-                    errInfo: extractOpenRouterErrorInfo(null, `HTTP ${retryRes.status}`),
-                  };
-                }
-              }
-            }
-          }
-
-          if (result.ok && result.outcome) {
-            sendEvent('result', result.outcome);
-          } else if (result.parseFailed) {
-            sendEvent('error', { error: result.parseFailed, status: 502 });
-          } else {
-            const errMsg = result.errInfo?.displayMessage
-              ? `OpenRouter 接口返回错误：${result.errInfo.displayMessage}`
-              : 'OpenRouter 流式返回错误';
-            sendEvent('error', {
-              error: errMsg,
-              status: result.errInfo?.code === 429 ? 429 : 502,
+            const streamResult = await consumeAiSseStream({
+              stage,
+              streamBody: upstreamRes.body,
+              decoder,
+              sendEvent,
+              extractGeminiChunk,
+              buildNormalizedProposal,
             });
+            if (streamResult.emittedReasoning) {
+              emittedAnyReasoning = true;
+            }
+            if (streamResult.ok && streamResult.outcome) {
+              sendEvent('result', streamResult.outcome);
+              controller.close();
+              return;
+            }
+            lastError =
+              streamResult.error ||
+              (stage.provider === 'gemini' ? 'Gemini 流式返回错误' : 'OpenRouter 流式返回错误');
+            lastStatus = streamResult.status || 502;
           }
-        } catch {
-          sendEvent('error', { error: '读取 AI 流式响应失败，请重试', status: 502 });
-        } finally {
-          controller.close();
         }
+
+        // All failover stages exhausted: mark noRetry so the client does not multiply attempts
+        sendEvent('error', {
+          error: lastError,
+          status: lastStatus,
+          noRetry: true,
+        });
+        controller.close();
       },
     });
 
@@ -3639,20 +3585,89 @@ const AI_MAX_HISTORY_TOTAL_CHARS = 16000;
 const AI_ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AI_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
+export type AiThinkingLevelValue = 'off' | 'low' | 'medium' | 'high';
+
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const OPENROUTER_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
-// Verified free multimodal fallback models on OpenRouter (per models[] fallback docs, max 3 entries)
-const OPENROUTER_IMAGE_MODELS = [
-  OPENROUTER_MODEL,
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-] as const;
-const OPENROUTER_IMAGE_FALLBACK_PRIMARY = 'google/gemma-4-31b-it:free';
-const OPENROUTER_IMAGE_FALLBACK_CHAIN = [
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-  'openrouter/free',
-] as const;
+export const OPENROUTER_PRIMARY_TEXT_MODEL = 'nvidia/nemotron-3.5-super-vl:free';
+export const OPENROUTER_FALLBACK_TEXT_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free';
+
+export const GEMINI_MODEL = 'gemini-2.5-flash-lite';
+const GEMINI_API_STREAM_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:streamGenerateContent?alt=sse`;
+// Official Gemini 2.5 Flash-Lite thinkingBudget values: 0 disables thinking,
+// minimum positive budget is 512, maximum is 24576.
+const GEMINI_THINKING_BUDGET_MAP: Record<AiThinkingLevelValue, number> = {
+  off: 0,
+  low: 1024,
+  medium: 8192,
+  high: 24576,
+};
+
+export interface AiRouteStage {
+  provider: 'openrouter' | 'gemini';
+  model: string;
+  maxAttempts: number;
+  includeReasoning: boolean;
+  openRouterReasoning?: { effort: 'none' | 'low' | 'high' } | { enabled: boolean };
+  geminiThinkingConfig?: { thinkingBudget: number; includeThoughts: boolean };
+}
+
+export function buildAiRouteStages(
+  hasImages: boolean,
+  thinkingLevel: AiThinkingLevelValue,
+  keys: { hasOpenRouterKey: boolean; hasGeminiKey: boolean },
+): AiRouteStage[] {
+  const geminiStage: AiRouteStage = {
+    provider: 'gemini',
+    model: GEMINI_MODEL,
+    maxAttempts: 1,
+    includeReasoning: thinkingLevel !== 'off',
+    geminiThinkingConfig: {
+      thinkingBudget: GEMINI_THINKING_BUDGET_MAP[thinkingLevel],
+      includeThoughts: thinkingLevel !== 'off',
+    },
+  };
+
+  if (hasImages) {
+    return [geminiStage];
+  }
+
+  const stages: AiRouteStage[] = [];
+  if (keys.hasOpenRouterKey) {
+    // nvidia/nemotron-3.5-super-vl:free: off->none, low->low, medium->low, high->high
+    const primaryEffort: 'none' | 'low' | 'high' =
+      thinkingLevel === 'off' ? 'none' : thinkingLevel === 'high' ? 'high' : 'low';
+    stages.push({
+      provider: 'openrouter',
+      model: OPENROUTER_PRIMARY_TEXT_MODEL,
+      maxAttempts: 3,
+      includeReasoning: primaryEffort !== 'none',
+      openRouterReasoning: { effort: primaryEffort },
+    });
+
+    // nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: off/low->disabled, medium/high->enabled
+    const nanoEnabled = thinkingLevel === 'medium' || thinkingLevel === 'high';
+    stages.push({
+      provider: 'openrouter',
+      model: OPENROUTER_FALLBACK_TEXT_MODEL,
+      maxAttempts: 3,
+      includeReasoning: nanoEnabled,
+      openRouterReasoning: { enabled: nanoEnabled },
+    });
+  }
+
+  if (keys.hasGeminiKey) {
+    stages.push(geminiStage);
+  }
+
+  return stages;
+}
+
+interface GeminiErrorInfo {
+  code: number | null;
+  statusText: string;
+  message: string;
+  displayMessage: string;
+}
 
 interface OpenRouterErrorInfo {
   code: number | null;
@@ -3660,18 +3675,6 @@ interface OpenRouterErrorInfo {
   providerName: string;
   raw: string;
   displayMessage: string;
-  shouldRetryWithoutReasoning: boolean;
-  isProviderFailure: boolean;
-}
-
-function sanitizeDiagnosticText(raw: string, maxLen = 220): string {
-  return raw
-    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[image-data]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
-    .replace(/\bsk-(?:or-)?[A-Za-z0-9_-]{8,}\b/g, '[redacted-key]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
 }
 
 function unwrapRawErrorDetail(raw: unknown): string {
@@ -3680,8 +3683,7 @@ function unwrapRawErrorDetail(raw: unknown): string {
     if (!trimmed) return '';
     if (trimmed.startsWith('{')) {
       try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        return unwrapRawErrorDetail(parsed);
+        return unwrapRawErrorDetail(JSON.parse(trimmed));
       } catch {
         return sanitizeDiagnosticText(trimmed);
       }
@@ -3701,9 +3703,6 @@ function unwrapRawErrorDetail(raw: unknown): string {
     }
     if (typeof obj.message === 'string' && obj.message.trim()) {
       return sanitizeDiagnosticText(obj.message);
-    }
-    if (typeof obj.detail === 'string' && obj.detail.trim()) {
-      return sanitizeDiagnosticText(obj.detail);
     }
     try {
       return sanitizeDiagnosticText(JSON.stringify(obj));
@@ -3749,86 +3748,11 @@ function extractOpenRouterErrorInfo(
   const baseMsg = message || sanitizeDiagnosticText(fallbackMessage, 200);
   let displayMessage = baseMsg;
   if (providerName || raw) {
-    const detailPart =
-      providerName && raw
-        ? `${providerName}：${raw}`
-        : providerName || raw;
+    const detailPart = providerName && raw ? `${providerName}：${raw}` : providerName || raw;
     displayMessage = baseMsg ? `${baseMsg}（${detailPart}）` : detailPart;
   }
 
-  const combinedLower = `${baseMsg} ${raw}`.toLowerCase();
-  const shouldRetryWithoutReasoning =
-    /(reasoning|effort|thinking)/.test(combinedLower) &&
-    /(unsupported|not support|invalid|unknown|unexpected|unrecognized|not allowed|cannot|disabled|mandatory)/.test(
-      combinedLower,
-    );
-  const isProviderFailure =
-    combinedLower.includes('provider returned error') ||
-    combinedLower.includes('content safety screening') ||
-    combinedLower.includes('temporarily unavailable') ||
-    combinedLower.includes('upstream') ||
-    combinedLower.includes('failed to generate') ||
-    combinedLower.includes('overloaded') ||
-    combinedLower.includes('rate limit') ||
-    code === 429 ||
-    code === 500 ||
-    code === 502 ||
-    code === 503 ||
-    code === 504;
-
-  return {
-    code,
-    message: baseMsg,
-    providerName,
-    raw,
-    displayMessage,
-    shouldRetryWithoutReasoning,
-    isProviderFailure,
-  };
-}
-
-function sanitizeAiHistory(
-  raw: unknown,
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  if (!Array.isArray(raw)) return [];
-  const candidates: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  for (const item of raw.slice(-AI_MAX_HISTORY_MESSAGES)) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const obj = item as Record<string, unknown>;
-    const role = obj.role;
-    if (role !== 'user' && role !== 'assistant') continue;
-    if (typeof obj.content !== 'string') continue;
-    const content = obj.content.trim().slice(0, AI_MAX_HISTORY_ITEM_CHARS);
-    if (!content) continue;
-    candidates.push({ role, content });
-  }
-
-  // Enforce total character budget keeping the most recent turns
-  const keptReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  let totalChars = 0;
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const entry = candidates[i];
-    if (totalChars + entry.content.length > AI_MAX_HISTORY_TOTAL_CHARS) {
-      break;
-    }
-    totalChars += entry.content.length;
-    keptReversed.push(entry);
-  }
-  const bounded = keptReversed.reverse();
-  while (bounded.length > 0 && bounded[0].role !== 'user') {
-    bounded.shift();
-  }
-  return bounded;
-}
-
-function parseThinkingLevel(raw: unknown): 'none' | 'low' | 'high' {
-  if (typeof raw === 'string') {
-    const lower = raw.trim().toLowerCase();
-    if (lower === 'none' || lower === 'low' || lower === 'high') {
-      return lower;
-    }
-  }
-  return 'low';
+  return { code, message: baseMsg, providerName, raw, displayMessage };
 }
 
 function extractOpenRouterMessageText(content: unknown): string {
@@ -3867,6 +3791,354 @@ function extractOpenRouterReasoningText(obj: Record<string, unknown>): string {
     }
   }
   return chunks.join('');
+}
+
+async function consumeAiSseStream(opts: {
+  stage: AiRouteStage;
+  streamBody: ReadableStream<Uint8Array>;
+  decoder: TextDecoder;
+  sendEvent: (event: string, data: unknown) => void;
+  extractGeminiChunk: (chunk: Record<string, unknown>) => {
+    modelVersion?: string;
+    thoughtParts: string[];
+    textParts: string[];
+    blockedReason?: string;
+    errInfo?: GeminiErrorInfo;
+  };
+  buildNormalizedProposal: (
+    rawContent: string,
+    reasoningText: string,
+    thinkingDurationMs: number,
+    includeReasoning: boolean,
+    respondedModel: string,
+  ) =>
+    | {
+        ok: true;
+        summary: string;
+        actions: unknown[];
+        model: string;
+        reasoning?: string;
+        thinkingDurationSec?: number;
+      }
+    | { ok: false; error: string };
+}): Promise<{
+  ok: boolean;
+  outcome?: Record<string, unknown>;
+  error?: string;
+  status?: number;
+  emittedReasoning: boolean;
+}> {
+  const { stage, streamBody, decoder, sendEvent, extractGeminiChunk, buildNormalizedProposal } = opts;
+  const reader = streamBody.getReader();
+  let sseBuffer = '';
+  let fullContent = '';
+  let fullReasoning = '';
+  let respondedModel = stage.model;
+  let thinkingStartMs: number | null = null;
+  let thinkingEndMs: number | null = null;
+  let thinkingDoneSent = false;
+  let streamErrorMsg: string | null = null;
+  let streamErrorStatus = 502;
+  let blockedReason = '';
+  let emittedReasoning = false;
+
+  let insideThinkTag = false;
+  let tagCarry = '';
+
+  const emitReasoning = (chunk: string) => {
+    if (!stage.includeReasoning || !chunk) return;
+    if (thinkingStartMs === null) {
+      thinkingStartMs = Date.now();
+    }
+    fullReasoning += chunk;
+    emittedReasoning = true;
+    sendEvent('reasoning', { delta: chunk });
+  };
+
+  const markThinkingDone = () => {
+    if (thinkingDoneSent || thinkingStartMs === null) return;
+    thinkingDoneSent = true;
+    thinkingEndMs = Date.now();
+    sendEvent('thinking_done', {
+      durationMs: Math.max(0, thinkingEndMs - thinkingStartMs),
+    });
+  };
+
+  const processContentChunk = (rawChunk: string, flushAll = false) => {
+    let input = tagCarry + rawChunk;
+    tagCarry = '';
+
+    while (input.length > 0) {
+      if (insideThinkTag) {
+        const closeIdx = input.indexOf('</think>');
+        if (closeIdx !== -1) {
+          emitReasoning(input.slice(0, closeIdx));
+          insideThinkTag = false;
+          input = input.slice(closeIdx + 8);
+          continue;
+        }
+        if (!flushAll) {
+          const tailKeep = findPartialTagSuffixLength(input, '</think>');
+          if (tailKeep > 0) {
+            emitReasoning(input.slice(0, input.length - tailKeep));
+            tagCarry = input.slice(input.length - tailKeep);
+            return;
+          }
+        }
+        emitReasoning(input);
+        return;
+      } else {
+        const openIdx = input.indexOf('<think>');
+        if (openIdx !== -1) {
+          const before = input.slice(0, openIdx);
+          if (before.trim()) markThinkingDone();
+          fullContent += before;
+          insideThinkTag = true;
+          input = input.slice(openIdx + 7);
+          continue;
+        }
+        if (!flushAll) {
+          const tailKeep = findPartialTagSuffixLength(input, '<think>');
+          if (tailKeep > 0) {
+            const safe = input.slice(0, input.length - tailKeep);
+            if (safe.trim()) markThinkingDone();
+            fullContent += safe;
+            tagCarry = input.slice(input.length - tailKeep);
+            return;
+          }
+        }
+        if (input.trim()) markThinkingDone();
+        fullContent += input;
+        return;
+      }
+    }
+  };
+
+  const processUpstreamLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith(':')) return;
+    if (!trimmed.startsWith('data:')) return;
+    const payloadStr = trimmed.slice(5).trim();
+    if (!payloadStr || payloadStr === '[DONE]') return;
+
+    let parsedChunk: Record<string, unknown>;
+    try {
+      parsedChunk = JSON.parse(payloadStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (stage.provider === 'gemini') {
+      const extracted = extractGeminiChunk(parsedChunk);
+      if (extracted.errInfo) {
+        const isQuota =
+          extracted.errInfo.code === 429 ||
+          extracted.errInfo.statusText === 'RESOURCE_EXHAUSTED';
+        streamErrorMsg = extracted.errInfo.displayMessage
+          ? `Gemini 接口返回错误：${extracted.errInfo.displayMessage}`
+          : 'Gemini 流式返回错误';
+        streamErrorStatus = isQuota ? 429 : 502;
+        return;
+      }
+      if (extracted.modelVersion) respondedModel = extracted.modelVersion;
+      if (extracted.thoughtParts.length > 0) emitReasoning(extracted.thoughtParts.join(''));
+      if (extracted.textParts.length > 0) processContentChunk(extracted.textParts.join(''), false);
+      if (extracted.blockedReason) blockedReason = extracted.blockedReason;
+      return;
+    }
+
+    if (typeof parsedChunk.model === 'string' && parsedChunk.model.trim()) {
+      respondedModel = parsedChunk.model.trim();
+    }
+    if (parsedChunk.error) {
+      const errInfo = extractOpenRouterErrorInfo(parsedChunk.error, 'OpenRouter 流式返回错误');
+      streamErrorMsg = errInfo.displayMessage
+        ? `OpenRouter 接口返回错误：${errInfo.displayMessage}`
+        : 'OpenRouter 流式返回错误';
+      streamErrorStatus = errInfo.code === 429 ? 429 : 502;
+      return;
+    }
+
+    const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
+    const first =
+      choices[0] && typeof choices[0] === 'object'
+        ? (choices[0] as Record<string, unknown>)
+        : null;
+    if (!first) return;
+    const delta =
+      first.delta && typeof first.delta === 'object'
+        ? (first.delta as Record<string, unknown>)
+        : null;
+    if (!delta) return;
+
+    const reasoningDelta = extractOpenRouterReasoningText(delta);
+    if (reasoningDelta) emitReasoning(reasoningDelta);
+    const contentDelta = extractOpenRouterMessageText(delta.content);
+    if (contentDelta) processContentChunk(contentDelta, false);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+      const lines = sseBuffer.split(/\r?\n/);
+      sseBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processUpstreamLine(line);
+        if (streamErrorMsg) break;
+      }
+      if (streamErrorMsg) break;
+    }
+
+    if (!streamErrorMsg) {
+      const tail = sseBuffer + decoder.decode();
+      if (tail.trim()) {
+        for (const line of tail.split(/\r?\n/)) {
+          processUpstreamLine(line);
+        }
+      }
+      processContentChunk('', true);
+      markThinkingDone();
+    }
+
+    if (streamErrorMsg) {
+      return {
+        ok: false,
+        error: streamErrorMsg,
+        status: streamErrorStatus,
+        emittedReasoning,
+      };
+    }
+
+    if (!fullContent.trim() && blockedReason) {
+      return { ok: false, error: blockedReason, status: 502, emittedReasoning };
+    }
+
+    const durationMs =
+      thinkingStartMs !== null ? Math.max(0, (thinkingEndMs ?? Date.now()) - thinkingStartMs) : 0;
+    const outcome = buildNormalizedProposal(
+      fullContent,
+      fullReasoning,
+      durationMs,
+      stage.includeReasoning,
+      respondedModel,
+    );
+    if (!outcome.ok) {
+      return { ok: false, error: outcome.error, status: 502, emittedReasoning };
+    }
+    return { ok: true, outcome, emittedReasoning };
+  } catch {
+    return {
+      ok: false,
+      error: '读取 AI 流式响应失败，请重试',
+      status: 502,
+      emittedReasoning,
+    };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+function sanitizeDiagnosticText(raw: string, maxLen = 220): string {
+  return raw
+    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[image-data]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted-key]')
+    .replace(/\bsk-(?:or-)?[A-Za-z0-9_-]{8,}\b/g, '[redacted-key]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function extractGeminiErrorInfo(
+  errVal: unknown,
+  fallbackMessage: string,
+): GeminiErrorInfo {
+  let code: number | null = null;
+  let statusText = '';
+  let message = '';
+
+  if (typeof errVal === 'string') {
+    message = sanitizeDiagnosticText(errVal, 200);
+  } else if (errVal && typeof errVal === 'object' && !Array.isArray(errVal)) {
+    const obj = errVal as Record<string, unknown>;
+    if (typeof obj.code === 'number' && Number.isFinite(obj.code)) {
+      code = obj.code;
+    } else if (typeof obj.code === 'string' && /^\d{3}$/.test(obj.code.trim())) {
+      code = Number(obj.code.trim());
+    }
+    if (typeof obj.status === 'string') {
+      statusText = sanitizeDiagnosticText(obj.status, 60).toUpperCase();
+    }
+    if (typeof obj.message === 'string') {
+      message = sanitizeDiagnosticText(obj.message, 200);
+    }
+  }
+
+  const baseMsg = message || sanitizeDiagnosticText(fallbackMessage, 200);
+  const displayMessage =
+    statusText && baseMsg && !baseMsg.includes(statusText)
+      ? `${baseMsg}（${statusText}）`
+      : baseMsg || statusText;
+
+  return {
+    code,
+    statusText,
+    message: baseMsg,
+    displayMessage,
+  };
+}
+
+function sanitizeAiHistory(
+  raw: unknown,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  if (!Array.isArray(raw)) return [];
+  const candidates: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const item of raw.slice(-AI_MAX_HISTORY_MESSAGES)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const role = obj.role;
+    if (role !== 'user' && role !== 'assistant') continue;
+    if (typeof obj.content !== 'string') continue;
+    const content = obj.content.trim().slice(0, AI_MAX_HISTORY_ITEM_CHARS);
+    if (!content) continue;
+    candidates.push({ role, content });
+  }
+
+  // Enforce total character budget keeping the most recent turns
+  const keptReversed: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let totalChars = 0;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const entry = candidates[i];
+    if (totalChars + entry.content.length > AI_MAX_HISTORY_TOTAL_CHARS) {
+      break;
+    }
+    totalChars += entry.content.length;
+    keptReversed.push(entry);
+  }
+  const bounded = keptReversed.reverse();
+  while (bounded.length > 0 && bounded[0].role !== 'user') {
+    bounded.shift();
+  }
+  return bounded;
+}
+
+function parseThinkingLevel(raw: unknown): AiThinkingLevelValue {
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'off' || lower === 'none') {
+      return 'off';
+    }
+    if (lower === 'low' || lower === 'medium' || lower === 'high') {
+      return lower;
+    }
+  }
+  return 'low';
 }
 
 function findPartialTagSuffixLength(input: string, tag: string): number {

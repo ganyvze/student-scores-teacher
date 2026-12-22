@@ -198,7 +198,8 @@ function loadThinkingLevel(): AiThinkingLevel {
   if (typeof window === 'undefined' || !window.localStorage) return 'low';
   try {
     const raw = window.localStorage.getItem(THINKING_LEVEL_STORAGE_KEY);
-    if (raw === 'none' || raw === 'low' || raw === 'high') {
+    if (raw === 'none' || raw === 'off') return 'off';
+    if (raw === 'low' || raw === 'medium' || raw === 'high') {
       return raw;
     }
     return 'low';
@@ -458,7 +459,7 @@ export function AiModeView({
     autoScrollInterruptedRef.current = false;
     const attached = images;
     const requestedLevel = thinkingLevel;
-    const allowReasoning = requestedLevel !== 'none';
+    const allowReasoning = requestedLevel !== 'off';
     const contextHistory = extractAiContextHistory(messages);
 
     const userMsg: AiChatMessage = {
@@ -484,7 +485,7 @@ export function AiModeView({
         role: 'assistant',
         text: '',
         error:
-          '当前为本地预览模式，未连接 Cloudflare Pages 后端。部署并配置 D1 与 OPENROUTER_API_KEY 后即可使用 AI 模式。',
+          '当前为本地预览模式，未连接 Cloudflare Pages 后端。部署并配置 D1 与 OPENROUTER_API_KEY / GEMINI_API_KEY 后即可使用 AI 模式。',
         createdAtMs: Date.now(),
       };
       setMessages((prev) => [...prev, errorMsg]);
@@ -530,6 +531,14 @@ export function AiModeView({
                 streamReasoningBuf += delta;
                 setLiveReasoning(streamReasoningBuf);
               },
+              onReasoningReset: () => {
+                streamReasoningBuf = '';
+                serverDurationSec = undefined;
+                thinkingStartMsRef.current = null;
+                setLiveReasoning('');
+                setLiveThinkingDone(false);
+                setLiveThinkingSec(1);
+              },
               onThinkingDone: (durationMs) => {
                 if (!allowReasoning) return;
                 const sec = Math.max(1, Math.round(durationMs / 1000));
@@ -546,7 +555,7 @@ export function AiModeView({
           retryDelayMs: 650,
           shouldRetry: (err) => {
             if (err instanceof ApiError) {
-              if (err.status === 401 || err.status === 400) return false;
+              if (err.status === 401 || err.status === 400 || err.noRetry) return false;
             }
             if (err instanceof Error && err.name === 'AbortError') return false;
             return true;
@@ -895,7 +904,7 @@ export function AiModeView({
 
         {submitting && (
           <div className="flex justify-start">
-            {thinkingLevel !== 'none' && liveReasoning ? (
+            {thinkingLevel !== 'off' && liveReasoning ? (
               <div className="w-full max-w-[95%] sm:max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3 bg-[var(--bg-card)] border border-[var(--border-default)]">
                 <ThinkingProcessBlock
                   reasoning={liveReasoning}

@@ -9,9 +9,10 @@ interface ThinkingSliderProps {
 }
 
 const LEVELS: Array<{ level: AiThinkingLevel; label: string; hint: string }> = [
-  { level: 'none', label: '低', hint: '关闭思考过程，极速响应' },
-  { level: 'low', label: '中', hint: '适度思考推理' },
-  { level: 'high', label: '高', hint: '深度思考推理' },
+  { level: 'off', label: '低', hint: 'Off · 关闭思考过程，极速响应' },
+  { level: 'low', label: '中', hint: 'Low · 轻度思考推理' },
+  { level: 'medium', label: '高', hint: 'Medium · 深度思考推理' },
+  { level: 'high', label: '极高', hint: 'High · 最大深度思考推理' },
 ];
 
 export function ThinkingSlider({ value, onChange, disabled = false }: ThinkingSliderProps) {
@@ -89,7 +90,7 @@ export function ThinkingSlider({ value, onChange, disabled = false }: ThinkingSl
       </div>
 
       {open && (
-        <div className="absolute bottom-full left-0 mb-2.5 w-[240px] z-40 isolate">
+        <div className="absolute bottom-full left-0 mb-2.5 w-[264px] z-40 isolate">
           {isMax && (
             <div
               aria-hidden="true"
@@ -135,7 +136,7 @@ export function ThinkingSlider({ value, onChange, disabled = false }: ThinkingSl
                   }}
                 />
 
-                {/* 3 subtle vertical tick bars centered on each stop */}
+                {/* 4 subtle vertical tick bars centered on each stop */}
                 {LEVELS.map((item, idx) => {
                   const tickRatio = idx / (LEVELS.length - 1);
                   const isThumbHere = idx === currentIndex;
@@ -184,8 +185,8 @@ export function ThinkingSlider({ value, onChange, disabled = false }: ThinkingSl
                 />
               </div>
 
-              {/* 3 clickable level labels */}
-              <div className="grid grid-cols-3 gap-1">
+              {/* 4 clickable level labels */}
+              <div className="grid grid-cols-4 gap-1">
                 {LEVELS.map((item, idx) => {
                   const active = idx === currentIndex;
                   const isItemMax = item.level === 'high';

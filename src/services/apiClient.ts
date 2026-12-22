@@ -22,10 +22,12 @@ export interface SessionStatus {
 
 export class ApiError extends Error {
   public status: number;
+  public noRetry: boolean;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, noRetry = false) {
     super(message);
     this.status = status;
+    this.noRetry = noRetry;
   }
 }
 
@@ -388,6 +390,7 @@ export async function fetchParentAppUrlApi(): Promise<{ ok: boolean; parentAppUr
 
 export interface AiStreamCallbacks {
   onReasoningDelta?: (delta: string) => void;
+  onReasoningReset?: () => void;
   onThinkingDone?: (durationMs: number) => void;
 }
 
@@ -462,6 +465,8 @@ export async function proposeAiEditsStreamApi(
     if (eventName === 'reasoning') {
       const delta = typeof payload.delta === 'string' ? payload.delta : '';
       if (delta) callbacks.onReasoningDelta?.(delta);
+    } else if (eventName === 'reasoning_reset') {
+      callbacks.onReasoningReset?.();
     } else if (eventName === 'thinking_done') {
       const durationMs = typeof payload.durationMs === 'number' ? payload.durationMs : 0;
       callbacks.onThinkingDone?.(durationMs);
@@ -471,7 +476,8 @@ export async function proposeAiEditsStreamApi(
           ? payload.error.trim()
           : 'AI 服务返回错误，请重试';
       const status = typeof payload.status === 'number' ? payload.status : 502;
-      throw new ApiError(msg, status);
+      const noRetry = payload.noRetry === true;
+      throw new ApiError(msg, status, noRetry);
     } else if (eventName === 'result') {
       finalResult = payload as unknown as AiProposalResponse;
     }
