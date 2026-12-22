@@ -74,6 +74,16 @@ import {
   savePreviewGradebook,
 } from './services/localPreviewStorage';
 import { getAiChatStorageKey, saveAiChatHistory } from './utils/aiChatStorage';
+import {
+  applyCellColorPatch,
+  applyCellScorePatch,
+  applyDeleteQuizPatch,
+  applyDeleteStudentPatch,
+  applyRenameStudentPatch,
+  applyUpdateQuizPatch,
+  createKeyedSerialQueue,
+  mergeRestoredStudentsCredentials,
+} from './utils/optimisticSync';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PasswordLoginView } from './components/PasswordLoginView';
 import { ClassSelector } from './components/ClassSelector';
@@ -124,6 +134,16 @@ function GradebookApp() {
   } | null>(null);
   const [undoing, setUndoing] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const activeClassIdRef = useRef<string>('');
+  const studentsRef = useRef<Student[]>([]);
+  const quizzesRef = useRef<Quiz[]>([]);
+  const classLoadSeqRef = useRef(0);
+  const syncSeqRef = useRef<Map<string, number>>(new Map());
+  const syncQueueRef = useRef(createKeyedSerialQueue());
+
+  activeClassIdRef.current = activeClassId;
+  studentsRef.current = students;
+  quizzesRef.current = quizzes;
 
   // In-memory QR tokens for local preview mode (never persisted to localStorage)
   const localQrTokensRef = useRef<Map<string, string>>(new Map());
@@ -203,28 +223,47 @@ function GradebookApp() {
     };
   }
 
-  const refreshCloudGradebook = useCallback(async (targetClassId?: string | null) => {
-    setDataLoading(true);
-    setApiErrorBanner(null);
-    try {
-      const preferred =
-        targetClassId !== undefined ? targetClassId : loadActiveClassId();
-      const data = await fetchGradebook(preferred);
-      setClasses(sortClassesByName(data.classes));
-      setActiveClassId(data.classId);
-      saveActiveClassId(data.classId);
-      setStudents(data.students);
-      setQuizzes(data.quizzes);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthenticated(false);
-        return;
+  const refreshCloudGradebook = useCallback(
+    async (targetClassId?: string | null, options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
+      const reqSeq = ++classLoadSeqRef.current;
+      if (!silent) {
+        setDataLoading(true);
+        setApiErrorBanner(null);
       }
-      setApiErrorBanner(err instanceof Error ? err.message : '读取数据失败，请刷新重试');
-    } finally {
-      setDataLoading(false);
-    }
-  }, []);
+      try {
+        const preferred =
+          targetClassId !== undefined ? targetClassId : loadActiveClassId();
+        const data = await fetchGradebook(preferred);
+        if (reqSeq !== classLoadSeqRef.current) return;
+        if (
+          silent &&
+          preferred &&
+          activeClassIdRef.current &&
+          activeClassIdRef.current !== preferred
+        ) {
+          return;
+        }
+        setClasses(sortClassesByName(data.classes));
+        setActiveClassId(data.classId);
+        saveActiveClassId(data.classId);
+        setStudents(data.students);
+        setQuizzes(data.quizzes);
+      } catch (err) {
+        if (reqSeq !== classLoadSeqRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        setApiErrorBanner(err instanceof Error ? err.message : '读取数据失败，请刷新重试');
+      } finally {
+        if (!silent && reqSeq === classLoadSeqRef.current) {
+          setDataLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -568,13 +607,40 @@ function GradebookApp() {
     showToast('saved');
   };
 
+  function enqueueOptimisticCloudSync(
+    syncKey: string,
+    targetClassId: string,
+    task: () => Promise<void>,
+    onRollback?: () => void,
+    fallbackMessage = '同步到云端失败，已恢复原值，请重试',
+  ) {
+    const seq = (syncSeqRef.current.get(syncKey) ?? 0) + 1;
+    syncSeqRef.current.set(syncKey, seq);
+
+    void syncQueueRef.current.enqueue(syncKey, async () => {
+      try {
+        await task();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        const isStillLatest = syncSeqRef.current.get(syncKey) === seq;
+        if (isStillLatest && activeClassIdRef.current === targetClassId) {
+          onRollback?.();
+        }
+        setApiErrorBanner(err instanceof Error ? err.message : fallbackMessage);
+      }
+    });
+  }
+
   async function runCloudMutation(task: (targetClassId: string) => Promise<void>) {
     const targetClassId = activeClassId;
     setApiErrorBanner(null);
-    const prevSnapshot = cloneSnapshot(targetClassId, students, quizzes);
+    const prevSnapshot = cloneSnapshot(targetClassId, studentsRef.current, quizzesRef.current);
     try {
       await task(targetClassId);
-      await refreshCloudGradebook(targetClassId);
+      await refreshCloudGradebook(targetClassId, { silent: true });
       setUndoSnapshot(prevSnapshot);
       showToast('saved');
     } catch (err) {
@@ -594,41 +660,34 @@ function GradebookApp() {
       setUndoSnapshot(null);
       return;
     }
-    setUndoing(true);
     setApiErrorBanner(null);
-    try {
-      if (storageMode === 'cloudflare') {
+    const restoredStudents = mergeRestoredStudentsCredentials(
+      target.students,
+      studentsRef.current,
+    );
+    setStudents(restoredStudents);
+    setQuizzes(target.quizzes);
+    setUndoSnapshot(null);
+    showToast('undone');
+
+    if (storageMode === 'cloudflare') {
+      setUndoing(true);
+      try {
         await restoreGradebookApi(target);
-        await refreshCloudGradebook(target.classId);
-      } else {
-        const currentCredsById = new Map(students.map((s) => [s.id, s]));
-        const restoredStudents = target.students.map((s) => {
-          const current = currentCredsById.get(s.id);
-          if (!current) return s;
-          return {
-            ...s,
-            hasParentCode: current.hasParentCode,
-            hasQrToken: current.hasQrToken,
-            parentEnabled: current.parentEnabled,
-            codeVersion: current.codeVersion,
-            isParentLocked: current.isParentLocked,
-          };
-        });
-        setStudents(restoredStudents);
-        setQuizzes(target.quizzes);
-        savePreviewGradebook(classes, restoredStudents, target.quizzes, activeClassId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthenticated(false);
+          return;
+        }
+        setApiErrorBanner(err instanceof Error ? err.message : '撤销失败，请重试');
+        void refreshCloudGradebook(target.classId, { silent: true });
+      } finally {
+        setUndoing(false);
       }
-      setUndoSnapshot(null);
-      showToast('undone');
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthenticated(false);
-        return;
-      }
-      setApiErrorBanner(err instanceof Error ? err.message : '撤销失败，请重试');
-    } finally {
-      setUndoing(false);
+      return;
     }
+
+    savePreviewGradebook(classes, restoredStudents, target.quizzes, activeClassId);
   }
 
   async function handlePasswordLogin(password: string) {
@@ -683,47 +742,65 @@ function GradebookApp() {
   async function handleRenameStudent(studentId: string, newName: string) {
     const trimmed = newName.trim().slice(0, STUDENT_NAME_MAX_LENGTH);
     if (!trimmed) return;
-    if (storageMode === 'cloudflare') {
-      await runCloudMutation((cid) => renameStudentApi(studentId, trimmed, cid));
-      return;
-    }
     if (
       activeStudents.some((s) => s.id !== studentId && s.name.trim() === trimmed)
     ) {
       throw new Error('已存在同名学生');
     }
-    const nextStudents = students.map((s) =>
-      s.id === studentId && s.classId === activeClassId
-        ? { ...s, name: trimmed, updatedAtMs: Date.now() }
-        : s,
-    );
+    const targetClassId = activeClassId;
+    const prevStudents = studentsRef.current;
+    const prevName = prevStudents.find((s) => s.id === studentId)?.name ?? null;
+    if (prevName === trimmed) return;
+
+    const nextStudents = applyRenameStudentPatch(prevStudents, targetClassId, studentId, trimmed);
+    if (storageMode === 'cloudflare') {
+      setApiErrorBanner(null);
+      setUndoSnapshot(cloneSnapshot(targetClassId, prevStudents, quizzesRef.current));
+      setStudents(nextStudents);
+      showToast('saved');
+      enqueueOptimisticCloudSync(
+        `student:rename:${targetClassId}:${studentId}`,
+        targetClassId,
+        () => renameStudentApi(studentId, trimmed, targetClassId),
+        () => {
+          if (prevName !== null) {
+            setStudents((curr) =>
+              applyRenameStudentPatch(curr, targetClassId, studentId, prevName),
+            );
+          }
+        },
+      );
+      return;
+    }
     commitLocalState(nextStudents, quizzes);
   }
 
   async function handleDeleteStudent(studentId: string) {
+    const targetClassId = activeClassId;
+    const prevStudents = studentsRef.current;
+    const prevQuizzes = quizzesRef.current;
+    const { students: nextStudents, quizzes: nextQuizzes } = applyDeleteStudentPatch(
+      prevStudents,
+      prevQuizzes,
+      targetClassId,
+      studentId,
+    );
     if (storageMode === 'cloudflare') {
-      await runCloudMutation((cid) => deleteStudentApi(studentId, cid));
+      setApiErrorBanner(null);
+      setUndoSnapshot(cloneSnapshot(targetClassId, prevStudents, prevQuizzes));
+      setStudents(nextStudents);
+      setQuizzes(nextQuizzes);
+      showToast('saved');
+      enqueueOptimisticCloudSync(
+        `student:delete:${targetClassId}:${studentId}`,
+        targetClassId,
+        () => deleteStudentApi(studentId, targetClassId),
+        () => {
+          void refreshCloudGradebook(targetClassId, { silent: true });
+        },
+      );
       return;
     }
-    const nextStudents = students.filter(
-      (s) => !(s.id === studentId && s.classId === activeClassId),
-    );
-    const nextQuizzes = quizzes.map((q) => {
-      if (q.classId !== activeClassId) return q;
-      const hasScore = Object.prototype.hasOwnProperty.call(q.scores, studentId);
-      const hasColor = Boolean(
-        q.cellColors && Object.prototype.hasOwnProperty.call(q.cellColors, studentId),
-      );
-      if (!hasScore && !hasColor) return q;
-      const nextScores = { ...q.scores };
-      delete nextScores[studentId];
-      let nextColors = q.cellColors ? { ...q.cellColors } : undefined;
-      if (nextColors) {
-        delete nextColors[studentId];
-        if (Object.keys(nextColors).length === 0) nextColors = undefined;
-      }
-      return { ...q, scores: nextScores, cellColors: nextColors };
-    });
     commitLocalState(nextStudents, nextQuizzes);
   }
 
@@ -734,7 +811,7 @@ function GradebookApp() {
       setApiErrorBanner(null);
       try {
         const res = await generateParentCodeApi(studentId);
-        await refreshCloudGradebook(activeClassId);
+        await refreshCloudGradebook(activeClassId, { silent: true });
         return {
           studentId: res.studentId,
           name: res.name,
@@ -791,7 +868,7 @@ function GradebookApp() {
       setApiErrorBanner(null);
       try {
         const res = await batchGenerateParentCodesApi(activeClassId);
-        await refreshCloudGradebook(activeClassId);
+        await refreshCloudGradebook(activeClassId, { silent: true });
         return res.items;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -848,7 +925,7 @@ function GradebookApp() {
       setApiErrorBanner(null);
       try {
         await toggleParentAccessApi(studentId, enabled);
-        await refreshCloudGradebook(activeClassId);
+        await refreshCloudGradebook(activeClassId, { silent: true });
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setAuthenticated(false);
@@ -997,36 +1074,57 @@ function GradebookApp() {
     maxScore: number;
     scores: Record<string, number>;
   }) {
-    if (storageMode === 'cloudflare') {
-      await runCloudMutation(async (cid) => {
-        if (input.quizId) {
-          await updateQuizApi(input.quizId, { ...input, classId: cid });
-        } else {
-          await createQuizApi({ ...input, classId: cid });
-        }
-      });
-      return;
-    }
-
     const now = Date.now();
     const safeMax = Math.min(
       Math.max(roundToOneDecimal(input.maxScore), 1),
       QUIZ_MAX_SCORE_LIMIT,
     );
     const safeTitle = input.title.trim().slice(0, QUIZ_TITLE_MAX_LENGTH);
+
+    if (storageMode === 'cloudflare') {
+      if (input.quizId) {
+        const quizId = input.quizId;
+        const targetClassId = activeClassId;
+        const prevQuizzes = quizzesRef.current;
+        const nextQuizzes = applyUpdateQuizPatch(
+          prevQuizzes,
+          targetClassId,
+          { quizId, title: safeTitle, date: input.date, maxScore: safeMax, scores: input.scores },
+          now,
+        );
+        setApiErrorBanner(null);
+        setUndoSnapshot(cloneSnapshot(targetClassId, studentsRef.current, prevQuizzes));
+        setQuizzes(nextQuizzes);
+        showToast('saved');
+        enqueueOptimisticCloudSync(
+          `quiz:update:${targetClassId}:${quizId}`,
+          targetClassId,
+          () => updateQuizApi(quizId, { ...input, title: safeTitle, maxScore: safeMax, classId: targetClassId }),
+          () => {
+            void refreshCloudGradebook(targetClassId, { silent: true });
+          },
+        );
+        return;
+      }
+      await runCloudMutation((cid) =>
+        createQuizApi({ ...input, title: safeTitle, maxScore: safeMax, classId: cid }),
+      );
+      return;
+    }
+
     let nextQuizzes: Quiz[];
     if (input.quizId) {
-      nextQuizzes = quizzes.map((q) =>
-        q.id === input.quizId && q.classId === activeClassId
-          ? {
-              ...q,
-              title: safeTitle,
-              date: input.date,
-              maxScore: safeMax,
-              scores: input.scores,
-              updatedAtMs: now,
-            }
-          : q,
+      nextQuizzes = applyUpdateQuizPatch(
+        quizzes,
+        activeClassId,
+        {
+          quizId: input.quizId,
+          title: safeTitle,
+          date: input.date,
+          maxScore: safeMax,
+          scores: input.scores,
+        },
+        now,
       );
     } else {
       const created: Quiz = {
@@ -1047,14 +1145,25 @@ function GradebookApp() {
   }
 
   async function handleDeleteQuiz(quizId: string) {
+    const targetClassId = activeClassId;
+    const prevQuizzes = quizzesRef.current;
+    const nextQuizzes = applyDeleteQuizPatch(prevQuizzes, targetClassId, quizId);
     if (storageMode === 'cloudflare') {
-      await runCloudMutation((cid) => deleteQuizApi(quizId, cid));
+      setApiErrorBanner(null);
+      setUndoSnapshot(cloneSnapshot(targetClassId, studentsRef.current, prevQuizzes));
+      setQuizzes(nextQuizzes);
+      showToast('saved');
+      enqueueOptimisticCloudSync(
+        `quiz:delete:${targetClassId}:${quizId}`,
+        targetClassId,
+        () => deleteQuizApi(quizId, targetClassId),
+        () => {
+          void refreshCloudGradebook(targetClassId, { silent: true });
+        },
+      );
       return;
     }
-    commitLocalState(
-      students,
-      quizzes.filter((q) => !(q.id === quizId && q.classId === activeClassId)),
-    );
+    commitLocalState(students, nextQuizzes);
   }
 
   async function handleUpdateCellScore(
@@ -1062,23 +1171,32 @@ function GradebookApp() {
     studentId: string,
     score: number | null,
   ) {
+    const targetClassId = activeClassId;
+    const prevQuizzes = quizzesRef.current;
+    const prevQuiz = prevQuizzes.find((q) => q.id === quizId);
+    const prevScoreRaw = prevQuiz?.scores[studentId];
+    const prevScore =
+      typeof prevScoreRaw === 'number' && Number.isFinite(prevScoreRaw) ? prevScoreRaw : null;
+    const nextQuizzes = applyCellScorePatch(prevQuizzes, targetClassId, quizId, studentId, score);
+
     if (storageMode === 'cloudflare') {
-      await runCloudMutation((cid) =>
-        updateQuizCellScoreApi(quizId, studentId, score, cid),
+      setApiErrorBanner(null);
+      setUndoSnapshot(cloneSnapshot(targetClassId, studentsRef.current, prevQuizzes));
+      setQuizzes(nextQuizzes);
+      showToast('saved');
+      enqueueOptimisticCloudSync(
+        `cell:score:${targetClassId}:${quizId}:${studentId}`,
+        targetClassId,
+        () => updateQuizCellScoreApi(quizId, studentId, score, targetClassId),
+        () => {
+          setQuizzes((curr) =>
+            applyCellScorePatch(curr, targetClassId, quizId, studentId, prevScore),
+          );
+        },
       );
       return;
     }
 
-    const nextQuizzes = quizzes.map((q) => {
-      if (q.id !== quizId || q.classId !== activeClassId) return q;
-      const nextScores = { ...q.scores };
-      if (score === null) {
-        delete nextScores[studentId];
-      } else {
-        nextScores[studentId] = score;
-      }
-      return { ...q, scores: nextScores, updatedAtMs: Date.now() };
-    });
     commitLocalState(students, nextQuizzes);
   }
 
@@ -1087,28 +1205,30 @@ function GradebookApp() {
     studentId: string,
     color: string | null,
   ) {
+    const targetClassId = activeClassId;
+    const prevQuizzes = quizzesRef.current;
+    const prevQuiz = prevQuizzes.find((q) => q.id === quizId);
+    const prevColor = prevQuiz?.cellColors?.[studentId] ?? null;
+    const nextQuizzes = applyCellColorPatch(prevQuizzes, targetClassId, quizId, studentId, color);
+
     if (storageMode === 'cloudflare') {
-      await runCloudMutation((cid) =>
-        updateQuizCellColorApi(quizId, studentId, color, cid),
+      setApiErrorBanner(null);
+      setUndoSnapshot(cloneSnapshot(targetClassId, studentsRef.current, prevQuizzes));
+      setQuizzes(nextQuizzes);
+      showToast('saved');
+      enqueueOptimisticCloudSync(
+        `cell:color:${targetClassId}:${quizId}:${studentId}`,
+        targetClassId,
+        () => updateQuizCellColorApi(quizId, studentId, color, targetClassId),
+        () => {
+          setQuizzes((curr) =>
+            applyCellColorPatch(curr, targetClassId, quizId, studentId, prevColor),
+          );
+        },
       );
       return;
     }
 
-    const nextQuizzes = quizzes.map((q) => {
-      if (q.id !== quizId || q.classId !== activeClassId) return q;
-      const nextColors = { ...(q.cellColors ?? {}) };
-      if (color === null) {
-        delete nextColors[studentId];
-      } else {
-        nextColors[studentId] = color;
-      }
-      const hasColors = Object.keys(nextColors).length > 0;
-      return {
-        ...q,
-        cellColors: hasColors ? nextColors : undefined,
-        updatedAtMs: Date.now(),
-      };
-    });
     commitLocalState(students, nextQuizzes);
   }
 
@@ -1118,9 +1238,9 @@ function GradebookApp() {
     }
     const targetClassId = activeClassId;
     setApiErrorBanner(null);
-    const prevSnapshot = cloneSnapshot(targetClassId, students, quizzes);
+    const prevSnapshot = cloneSnapshot(targetClassId, studentsRef.current, quizzesRef.current);
     const result = await applyAiEditsApi(actions, targetClassId);
-    await refreshCloudGradebook(targetClassId);
+    await refreshCloudGradebook(targetClassId, { silent: true });
     setUndoSnapshot(prevSnapshot);
     showToast('saved');
     return result;
